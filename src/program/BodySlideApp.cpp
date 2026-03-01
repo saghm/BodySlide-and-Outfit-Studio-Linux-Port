@@ -2074,39 +2074,12 @@ bool BodySlideApp::SetDefaultConfig() {
 		}
 	}
 #else
-	// On Linux, try to auto-detect MO2/Fluorine instances
-	if (Config["MO2ProfilePath"].empty()) {
-		auto instances = MO2::AutoDetect::FindInstances();
-		for (auto& inst : instances) {
-			int gameIdx = MO2::AutoDetect::MapGameName(inst.gameName);
-			if (gameIdx == static_cast<int>(targetGame)) {
-				wxLogMessage("MO2: Auto-detected %s instance at %s", inst.gameName, inst.instanceDir.string());
-
-				// Set MO2 config from detected instance
-				std::string profileDir;
-				if (!inst.activeProfile.empty() && !inst.profiles.empty()) {
-					profileDir = (inst.instanceDir / "profiles" / inst.activeProfile).string();
-				}
-				else if (!inst.profiles.empty()) {
-					profileDir = (inst.instanceDir / "profiles" / inst.profiles.front()).string();
-				}
-
-				if (!profileDir.empty()) {
-					Config.SetDefaultValue("MO2ProfilePath", profileDir);
-					Config.SetDefaultValue("MO2ModsDir", inst.modsDir.string());
-					Config.SetDefaultValue("MO2GameDataDir", inst.gameDataDir.string());
-
-					if (Config["GameDataPath"].empty())
-						Config.SetDefaultValue("GameDataPath", inst.gameDataDir.string());
-				}
-				break;
-			}
-		}
-	}
-
-	// Initialize MO2 VFS if configured
+	// Initialize MO2 VFS if configured via settings
 	if (!Config["MO2ProfilePath"].empty()) {
 		InitMO2Profile();
+
+		if (Config["GameDataPath"].empty() && !Config["MO2GameDataDir"].empty())
+			Config.SetDefaultValue("GameDataPath", Config["MO2GameDataDir"]);
 	}
 #endif
 
@@ -5393,44 +5366,6 @@ void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 		if (!curProfile.IsEmpty())
 			choiceMO2Profile->SetStringSelection(curProfile);
 
-		// Auto-detect button handler
-		wxButton* btnMO2Detect = XRCCTRL(*settings, "btnMO2Detect", wxButton);
-		btnMO2Detect->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
-			auto instances = MO2::AutoDetect::FindInstances();
-			if (instances.empty()) {
-				wxMessageBox("No MO2/Fluorine instances found.", "Auto-Detect", wxICON_INFORMATION);
-				return;
-			}
-
-			// If multiple instances, let user choose
-			wxArrayString choices;
-			for (auto& inst : instances)
-				choices.Add(wxString::FromUTF8(inst.gameName + " - " + inst.instanceDir.string()));
-
-			int sel = 0;
-			if (choices.size() > 1) {
-				wxSingleChoiceDialog dlg(settings, "Select an MO2/Fluorine instance:", "Auto-Detect", choices);
-				if (dlg.ShowModal() != wxID_OK)
-					return;
-				sel = dlg.GetSelection();
-			}
-
-			auto& inst = instances[sel];
-			dpMO2Instance->SetPath(wxString::FromUTF8(inst.instanceDir.string()));
-			cbUseMO2->SetValue(true);
-
-			// Populate and select profile
-			populateMO2Profiles(dpMO2Instance->GetPath());
-			if (!inst.activeProfile.empty())
-				choiceMO2Profile->SetStringSelection(wxString::FromUTF8(inst.activeProfile));
-			else if (choiceMO2Profile->GetCount() > 0)
-				choiceMO2Profile->SetSelection(0);
-
-			// Also update game data path if detected
-			if (!inst.gameDataDir.empty())
-				dpGameDataPath->SetPath(wxString::FromUTF8(inst.gameDataDir.string()));
-		});
-
 		// Update profiles when instance path changes
 		dpMO2Instance->Bind(wxEVT_DIRPICKER_CHANGED, [&](wxFileDirPickerEvent& evt) {
 			populateMO2Profiles(evt.GetPath());
@@ -5516,16 +5451,16 @@ void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 			Config.SetValue("MO2/Profile", mo2ProfileName.ToUTF8().data());
 
 			if (cbUseMO2->IsChecked() && !mo2InstPath.IsEmpty() && !mo2ProfileName.IsEmpty()) {
-				// Parse the MO2 ini to get mods dir and game data dir
-				std::string iniPath = mo2InstPath.ToStdString() + "/ModOrganizer.ini";
-				auto instances = MO2::AutoDetect::FindInstances();
-				for (auto& inst : instances) {
-					if (inst.instanceDir.string() == mo2InstPath.ToStdString()) {
-						Config.SetValue("MO2/ModsDir", inst.modsDir.string());
-						Config.SetValue("MO2/GameDataDir", inst.gameDataDir.string());
-						Config.SetValue("MO2/ProfilePath", (inst.instanceDir / "profiles" / mo2ProfileName.ToStdString()).string());
-						break;
-					}
+				// Parse the MO2 ini directly from the user-provided instance path
+				MO2::InstanceInfo inst;
+				if (MO2::AutoDetect::ParseInstance(mo2InstPath.ToStdString(), inst)) {
+					Config.SetValue("MO2ModsDir", inst.modsDir.string());
+					Config.SetValue("MO2GameDataDir", inst.gameDataDir.string());
+					Config.SetValue("MO2ProfilePath", (inst.instanceDir / "profiles" / mo2ProfileName.ToStdString()).string());
+
+					// Set game data path if not already set
+					if (!inst.gameDataDir.empty() && dpGameDataPath->GetPath().IsEmpty())
+						dpGameDataPath->SetPath(wxString::FromUTF8(inst.gameDataDir.string()));
 				}
 
 				// Re-initialize MO2 profile

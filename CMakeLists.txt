@@ -122,10 +122,12 @@ endif()
 
 include(${wxWidgets_USE_FILE})
 target_include_directories(OutfitStudio SYSTEM PRIVATE
-	$<$<BOOL:${HAS_FBXSDK}>:${fbxsdk_dir}/include>
 	/usr/include/wine/windows
 	${GLIB2_INCLUDE_DIRS}
 	)
+if(HAS_FBXSDK)
+	target_include_directories(OutfitStudio SYSTEM PRIVATE ${fbxsdk_dir}/include)
+endif()
 target_include_directories(BodySlide SYSTEM PRIVATE
 	/usr/include/wine/windows
 	${GLIB2_INCLUDE_DIRS}
@@ -148,8 +150,10 @@ target_link_libraries(OutfitStudio
 	${wxWidgets_LIBRARIES}
 	${OPENGL_LIBRARIES}
 	${GLEW_LIBRARIES}
-	$<$<BOOL:${HAS_FBXSDK}>:${fbxsdk}>
 	xml2)
+if(HAS_FBXSDK)
+	target_link_libraries(OutfitStudio ${fbxsdk})
+endif()
 
 target_link_libraries(BodySlide
 	${wxWidgets_LIBRARIES}

@@ -13,8 +13,8 @@ namespace MO2 {
 
 namespace fs = std::filesystem;
 
-/// Detected MO2/Fluorine instance
-struct DetectedInstance {
+/// Parsed MO2/Fluorine instance data
+struct InstanceInfo {
 	std::string gameName;      // e.g., "Skyrim Special Edition"
 	fs::path instanceDir;      // MO2 instance root (contains mods/, profiles/)
 	fs::path gameDir;          // Game install directory
@@ -24,26 +24,19 @@ struct DetectedInstance {
 	std::vector<std::string> profiles; // Available profile names
 };
 
-/// Auto-detect MO2/Fluorine instances on the system
+/// Utilities for parsing MO2/Fluorine instance directories
 class AutoDetect {
 public:
-	/// Scan for all MO2/Fluorine instances
-	static std::vector<DetectedInstance> FindInstances();
-
 	/// Convert a Wine path (Z:\home\...) to a native Linux path (/home/...)
 	static std::string ConvertWinePath(const std::string& winePath);
 
 	/// Map an MO2 game name to a BodySlide target game index, or -1 if unsupported
 	static int MapGameName(const std::string& gameName);
 
-private:
-	/// Scan for ModOrganizer.ini files in common locations
-	static std::vector<fs::path> FindMO2IniFiles();
+	/// Parse a ModOrganizer.ini from an instance directory
+	static bool ParseInstance(const fs::path& instanceDir, InstanceInfo& instance);
 
-	/// Parse a single ModOrganizer.ini file
-	static bool ParseMO2Ini(const fs::path& iniPath, DetectedInstance& instance);
-
-	/// Find available profiles in an instance
+	/// Find available profiles in an instance directory
 	static std::vector<std::string> FindProfiles(const fs::path& instanceDir);
 };
 

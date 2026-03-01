@@ -8,9 +8,7 @@ See the included LICENSE file
 #include <wx/log.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <fstream>
-#include <regex>
 #include <sstream>
 
 namespace MO2 {
@@ -87,69 +85,13 @@ int AutoDetect::MapGameName(const std::string& gameName) {
 	return -1;
 }
 
-std::vector<fs::path> AutoDetect::FindMO2IniFiles() {
-	std::vector<fs::path> results;
-	std::error_code ec;
-
-	const char* home = std::getenv("HOME");
-	if (!home)
-		return results;
-
-	fs::path homeDir(home);
-
-	// Check ~/Games/*/ for ModOrganizer.ini (common MO2 portable installs)
-	fs::path gamesDir = homeDir / "Games";
-	if (fs::exists(gamesDir, ec) && fs::is_directory(gamesDir, ec)) {
-		for (auto& entry : fs::directory_iterator(gamesDir, ec)) {
-			if (!entry.is_directory())
-				continue;
-			fs::path iniPath = entry.path() / "ModOrganizer.ini";
-			if (fs::exists(iniPath, ec))
-				results.push_back(iniPath);
-		}
-	}
-
-	// Check ~/.local/share/fluorine/ for Fluorine instances
-	// Fluorine stores instances as subdirectories with game names
-	fs::path fluorineDir = homeDir / ".local" / "share" / "fluorine";
-	if (fs::exists(fluorineDir, ec) && fs::is_directory(fluorineDir, ec)) {
-		for (auto& entry : fs::directory_iterator(fluorineDir, ec)) {
-			if (!entry.is_directory())
-				continue;
-			// Skip non-instance directories
-			std::string name = entry.path().filename().string();
-			if (name == "plugins" || name == "dlls" || name == "lib" || name == "bin" || name == "logs" || name == "config" || name == "stylesheets" ||
-				name == "plugin_data" || name == "Prefix" || name == "python" || name == "ModOrganizer-core" || name == "fluorine-manager")
-				continue;
-
-			fs::path iniPath = entry.path() / "ModOrganizer.ini";
-			if (fs::exists(iniPath, ec))
-				results.push_back(iniPath);
-		}
-	}
-
-	// Check common Steam/Proton locations
-	fs::path steamDir = homeDir / ".local" / "share" / "Steam" / "steamapps" / "common";
-	if (fs::exists(steamDir, ec) && fs::is_directory(steamDir, ec)) {
-		for (auto& entry : fs::directory_iterator(steamDir, ec)) {
-			if (!entry.is_directory())
-				continue;
-			fs::path iniPath = entry.path() / "ModOrganizer.ini";
-			if (fs::exists(iniPath, ec))
-				results.push_back(iniPath);
-		}
-	}
-
-	wxLogMessage("MO2: Found %zu ModOrganizer.ini files", results.size());
-	return results;
-}
-
-bool AutoDetect::ParseMO2Ini(const fs::path& iniPath, DetectedInstance& instance) {
+bool AutoDetect::ParseInstance(const fs::path& instanceDir, InstanceInfo& instance) {
+	fs::path iniPath = instanceDir / "ModOrganizer.ini";
 	std::ifstream file(iniPath);
 	if (!file.is_open())
 		return false;
 
-	instance.instanceDir = iniPath.parent_path();
+	instance.instanceDir = instanceDir;
 	std::string currentSection;
 	std::string line;
 
@@ -185,8 +127,6 @@ bool AutoDetect::ParseMO2Ini(const fs::path& iniPath, DetectedInstance& instance
 			else if (key == "selected_profile") {
 				// Handle @ByteArray(...) wrapper
 				instance.activeProfile = ConvertWinePath(value);
-				// activeProfile is just a name, not a path — strip any path chars
-				// that ConvertWinePath might have left
 			}
 		}
 		else if (currentSection == "Settings") {
@@ -238,29 +178,6 @@ std::vector<std::string> AutoDetect::FindProfiles(const fs::path& instanceDir) {
 	}
 
 	return profiles;
-}
-
-std::vector<DetectedInstance> AutoDetect::FindInstances() {
-	std::vector<DetectedInstance> instances;
-
-	auto iniFiles = FindMO2IniFiles();
-	for (auto& iniPath : iniFiles) {
-		DetectedInstance instance;
-		if (ParseMO2Ini(iniPath, instance)) {
-			// Only include instances for games BodySlide supports
-			if (MapGameName(instance.gameName) >= 0) {
-				wxLogMessage("MO2: Detected supported instance: %s at %s",
-							 instance.gameName, instance.instanceDir.string());
-				instances.push_back(std::move(instance));
-			}
-			else {
-				wxLogMessage("MO2: Skipping unsupported game: %s", instance.gameName);
-			}
-		}
-	}
-
-	wxLogMessage("MO2: Found %zu supported MO2/Fluorine instances", instances.size());
-	return instances;
 }
 
 } // namespace MO2

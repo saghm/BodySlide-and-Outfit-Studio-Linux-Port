@@ -686,35 +686,13 @@ bool OutfitStudio::SetDefaultConfig() {
 		wxLogMessage("Game data path in config: %s", Config["GameDataPath"]);
 
 #ifndef _WINDOWS
-	// On Linux, try to auto-detect MO2/Fluorine instances
-	if (Config["MO2ProfilePath"].empty()) {
-		auto instances = MO2::AutoDetect::FindInstances();
-		for (auto& inst : instances) {
-			int gameIdx = MO2::AutoDetect::MapGameName(inst.gameName);
-			if (gameIdx == static_cast<int>(targetGame)) {
-				wxLogMessage("MO2: Auto-detected %s instance at %s", inst.gameName, inst.instanceDir.string());
-
-				std::string profileDir;
-				if (!inst.activeProfile.empty() && !inst.profiles.empty())
-					profileDir = (inst.instanceDir / "profiles" / inst.activeProfile).string();
-				else if (!inst.profiles.empty())
-					profileDir = (inst.instanceDir / "profiles" / inst.profiles.front()).string();
-
-				if (!profileDir.empty()) {
-					Config.SetDefaultValue("MO2ProfilePath", profileDir);
-					Config.SetDefaultValue("MO2ModsDir", inst.modsDir.string());
-					Config.SetDefaultValue("MO2GameDataDir", inst.gameDataDir.string());
-
-					if (Config["GameDataPath"].empty())
-						Config.SetDefaultValue("GameDataPath", inst.gameDataDir.string());
-				}
-				break;
-			}
-		}
-	}
-
-	if (!Config["MO2ProfilePath"].empty())
+	// Initialize MO2 VFS if configured via settings
+	if (!Config["MO2ProfilePath"].empty()) {
 		InitMO2Profile();
+
+		if (Config["GameDataPath"].empty() && !Config["MO2GameDataDir"].empty())
+			Config.SetDefaultValue("GameDataPath", Config["MO2GameDataDir"]);
+	}
 #endif
 
 	if (!Config["OutputDataPath"].empty()) {
