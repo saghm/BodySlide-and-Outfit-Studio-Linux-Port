@@ -21,10 +21,18 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "../utils/StringStuff.h"
 
 #include <atomic>
+#include <future>
 #include <regex>
+
 #include <wx/wrapsizer.h>
 #include <wx/treelist.h>
 #include <wx/debugrpt.h>
+#ifndef _WINDOWS
+#include <wx/choicdlg.h>
+#include <filesystem>
+#include <glib.h>
+#include <gtk/gtk.h>
+#endif
 
 #ifdef WIN64
 #include <concurrent_unordered_map.h>
@@ -35,6 +43,218 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 
 using namespace nifly;
+
+#ifndef _WINDOWS
+// Custom draw callback for GtkScale widgets.
+// GtkScale's CSS rendering doesn't work inside wxPizza/wxScrolledWindow on GTK3,
+// so we draw the slider manually using Cairo.
+static gboolean SliderDrawCallback(GtkWidget* widget, cairo_t* cr, gpointer) {
+	GtkAllocation a;
+	gtk_widget_get_allocation(widget, &a);
+	GtkAdjustment* adj = gtk_range_get_adjustment(GTK_RANGE(widget));
+	double lower = gtk_adjustment_get_lower(adj);
+	double upper = gtk_adjustment_get_upper(adj);
+	double value = gtk_range_get_value(GTK_RANGE(widget));
+	double range = upper - lower;
+	double frac = range > 0 ? (value - lower) / range : 0;
+
+	int troughH = 4;
+	int troughY = a.height / 2 - troughH / 2;
+	int handleR = 7;
+	int handleX = (int)(frac * (a.width - handleR * 2)) + handleR;
+
+	// Trough background
+	cairo_set_source_rgb(cr, 0.3, 0.3, 0.3);
+	cairo_rectangle(cr, 0, troughY, a.width, troughH);
+	cairo_fill(cr);
+
+	// Filled portion
+	cairo_set_source_rgb(cr, 0.35, 0.55, 0.75);
+	cairo_rectangle(cr, 0, troughY, handleX, troughH);
+	cairo_fill(cr);
+
+	// Handle
+	cairo_set_source_rgb(cr, 0.75, 0.75, 0.75);
+	cairo_arc(cr, handleX, a.height / 2, handleR, 0, 2 * G_PI);
+	cairo_fill(cr);
+
+	// Handle border
+	cairo_set_source_rgb(cr, 0.5, 0.5, 0.5);
+	cairo_arc(cr, handleX, a.height / 2, handleR, 0, 2 * G_PI);
+	cairo_set_line_width(cr, 1.0);
+	cairo_stroke(cr);
+
+	return TRUE;
+}
+
+static void ConnectSliderDraw(wxSlider* slider) {
+	if (!slider)
+		return;
+	GtkWidget* w = static_cast<GtkWidget*>(slider->GetHandle());
+	if (!w)
+		return;
+	g_signal_connect(w, "draw", G_CALLBACK(SliderDrawCallback), nullptr);
+}
+
+// GTK3/Wayland: GtkComboBox popup crashes when it exceeds 65535px (Wayland surface limit).
+// GtkComboBox's popup_window is a private field inaccessible via gtk_container_forall,
+// and its internal list_position() overrides scroll policy, making it impossible to limit
+// the popup height from outside. Instead, we intercept clicks on wxChoice and show a
+// searchable dialog — which is better UX for lists with thousands of items anyway.
+class wxSearchableChoiceDialog : public wxDialog {
+public:
+	wxSearchableChoiceDialog(wxWindow* parent, const wxString& title,
+							 const wxArrayString& allItems, int currentSel)
+		: wxDialog(parent, wxID_ANY, title, wxDefaultPosition, wxSize(500, 600),
+				   wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+		, m_allItems(allItems) {
+		auto* sizer = new wxBoxSizer(wxVERTICAL);
+
+		m_search = new wxSearchCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
+		m_search->ShowSearchButton(true);
+		m_search->ShowCancelButton(true);
+		m_search->SetDescriptiveText(_("Type to filter..."));
+		sizer->Add(m_search, 0, wxEXPAND | wxALL, 5);
+
+		m_listBox = new wxListBox(this, wxID_ANY);
+		sizer->Add(m_listBox, 1, wxEXPAND | wxALL, 5);
+
+		m_listBox->Set(m_allItems);
+
+		if (currentSel >= 0 && currentSel < (int)m_listBox->GetCount())
+			m_listBox->SetSelection(currentSel);
+
+		auto* btnSizer = CreateStdDialogButtonSizer(wxOK | wxCANCEL);
+		sizer->Add(btnSizer, 0, wxEXPAND | wxALL, 5);
+
+		SetSizer(sizer);
+
+		m_search->Bind(wxEVT_TEXT, &wxSearchableChoiceDialog::OnFilter, this);
+		m_listBox->Bind(wxEVT_LISTBOX_DCLICK, [this](wxCommandEvent&) { EndModal(wxID_OK); });
+
+		m_search->SetFocus();
+		CenterOnParent();
+	}
+
+	wxString GetSelectedString() const {
+		int sel = m_listBox->GetSelection();
+		if (sel >= 0)
+			return m_listBox->GetString(sel);
+		return wxEmptyString;
+	}
+
+	/// Clear the listbox before destruction to avoid expensive
+	/// GTK widget teardown for thousands of list items.
+	void ClearBeforeDestroy() {
+		if (m_listBox)
+			m_listBox->Clear();
+	}
+
+private:
+	void OnFilter(wxCommandEvent&) {
+		wxString filter = m_search->GetValue().Lower();
+		m_listBox->Clear();
+
+		if (filter.empty()) {
+			m_listBox->Set(m_allItems);
+			return;
+		}
+
+		for (const auto& item : m_allItems) {
+			if (item.Lower().Contains(filter))
+				m_listBox->Append(item);
+		}
+
+		if (m_listBox->GetCount() > 0)
+			m_listBox->SetSelection(0);
+	}
+
+	wxSearchCtrl* m_search;
+	wxListBox* m_listBox;
+	wxArrayString m_allItems;
+};
+
+// GTK3: GtkComboBox opens its popup via an internal GtkToggleButton's button-press-event.
+// We find that toggle button, disconnect GTK's handler, and connect our own that shows
+// a searchable dialog instead.
+struct ChoiceOverrideData {
+	wxChoice* choice;
+	wxWindow* parent;
+};
+
+static void FindToggleButton(GtkWidget* child, gpointer data) {
+	GtkWidget** out = static_cast<GtkWidget**>(data);
+	if (*out)
+		return;
+	if (GTK_IS_TOGGLE_BUTTON(child)) {
+		*out = child;
+		return;
+	}
+	if (GTK_IS_CONTAINER(child))
+		gtk_container_forall(GTK_CONTAINER(child), FindToggleButton, data);
+}
+
+static gboolean OnComboButtonPress(GtkWidget*, GdkEventButton*, gpointer userData) {
+	auto* data = static_cast<ChoiceOverrideData*>(userData);
+	wxChoice* choice = data->choice;
+	wxWindow* parent = data->parent;
+
+	wxTheApp->CallAfter([choice, parent]() {
+		// Collect items from the wxChoice up front (avoids repeated GTK queries)
+		wxArrayString allItems;
+		unsigned count = choice->GetCount();
+		allItems.Alloc(count);
+		for (unsigned i = 0; i < count; i++)
+			allItems.Add(choice->GetString(i));
+		int curSel = choice->GetSelection();
+
+		auto* dlg = new wxSearchableChoiceDialog(parent, choice->GetName(), allItems, curSel);
+
+		if (dlg->ShowModal() == wxID_OK) {
+			wxString selected = dlg->GetSelectedString();
+			if (!selected.empty()) {
+				choice->SetStringSelection(selected);
+				wxCommandEvent evt(wxEVT_CHOICE, choice->GetId());
+				evt.SetInt(choice->GetSelection());
+				evt.SetString(selected);
+				evt.SetEventObject(choice);
+				choice->ProcessWindowEvent(evt);
+			}
+		}
+
+		// Clear listbox items before destruction — GTK teardown of
+		// thousands of GtkListBoxRow widgets is extremely slow otherwise.
+		dlg->ClearBeforeDestroy();
+		dlg->Destroy();
+	});
+
+	return TRUE; // eat the event — don't let GTK open its popup
+}
+
+static void BindChoicePopupOverride(wxChoice* choice, wxWindow* parent) {
+	if (!choice)
+		return;
+
+	GtkWidget* w = static_cast<GtkWidget*>(choice->GetHandle());
+	if (!w || !GTK_IS_COMBO_BOX(w))
+		return;
+
+	// Find the internal GtkToggleButton that triggers the popup
+	GtkWidget* toggleButton = nullptr;
+	gtk_container_forall(GTK_CONTAINER(w), FindToggleButton, &toggleButton);
+
+	if (toggleButton) {
+		// Disconnect GTK's internal button-press-event handlers
+		guint sigId = g_signal_lookup("button-press-event", GTK_TYPE_WIDGET);
+		g_signal_handlers_disconnect_matched(toggleButton, G_SIGNAL_MATCH_ID,
+			sigId, 0, nullptr, nullptr, nullptr);
+
+		// Connect our handler
+		auto* data = new ChoiceOverrideData{choice, parent};
+		g_signal_connect(toggleButton, "button-press-event", G_CALLBACK(OnComboButtonPress), data);
+	}
+}
+#endif
 
 ConfigurationManager Config;
 ConfigurationManager BodySlideConfig;
@@ -113,8 +333,33 @@ bool BodySlideApp::OnInit() {
 	if (!wxApp::OnInit())
 		return false;
 
+#ifndef _WINDOWS
+	// Suppress harmless GTK warnings about slider trough sizing
+	// (GtkScale widgets get measured at 0 height when hidden in sizers)
+	g_log_set_writer_func([](GLogLevelFlags logLevel, const GLogField* fields, gsize nFields, gpointer) -> GLogWriterOutput {
+		for (gsize i = 0; i < nFields; i++) {
+			if (strcmp(fields[i].key, "MESSAGE") == 0 && fields[i].value) {
+				const char* msg = static_cast<const char*>(fields[i].value);
+				// Suppress harmless GTK warnings
+				if (strstr(msg, "for_size smaller than min-size") || strstr(msg, "Negative content"))
+					return G_LOG_WRITER_HANDLED;
+				// Suppress Wayland surface size critical (non-fatal, just a warning for us)
+				if (strstr(msg, "Truncating shared memory") || strstr(msg, "taller than 65535"))
+					return G_LOG_WRITER_HANDLED;
+			}
+		}
+		return g_log_writer_default(logLevel, fields, nFields, nullptr);
+	}, nullptr, nullptr);
+
+#endif
+
 #ifdef _DEBUG
 	std::string dataDir{wxGetCwd().ToUTF8()};
+#elif !defined(_WINDOWS)
+	// On Linux/macOS, use the executable's directory rather than
+	// wxStandardPaths::GetDataDir() which points to a system install path.
+	wxFileName execPath(wxStandardPaths::Get().GetExecutablePath());
+	std::string dataDir{execPath.GetPath().ToUTF8()};
 #else
 	std::string dataDir{wxStandardPaths::Get().GetDataDir().ToUTF8()};
 #endif
@@ -210,7 +455,15 @@ bool BodySlideApp::OnInit() {
 	LoadSliderSets();
 
 	if (cmdGroupBuild.empty()) {
+#ifndef _WINDOWS
+		// On GTK3, use a timer to defer data loading until after
+		// the window has had a chance to paint (show empty frame first).
+		// CallAfter runs before the first paint; a timer gives the event
+		// loop a chance to process the initial expose/draw events.
+		sliderView->delayLoad.Start(50, true);
+#else
 		sliderView->delayLoad.Start(100, true);
+#endif
 		wxLogMessage("BodySlide initialized.");
 	}
 	else {
@@ -315,6 +568,44 @@ void BodySlideApp::OnFatalException() {
 }
 
 
+#ifndef _WINDOWS
+bool BodySlideApp::InitMO2Profile() {
+	std::string profilePath = Config["MO2ProfilePath"];
+	std::string modsDir = Config["MO2ModsDir"];
+	std::string gameDataDir = Config["MO2GameDataDir"];
+
+	if (profilePath.empty() || modsDir.empty())
+		return false;
+
+	// Use configured GameDataPath as fallback for game data dir
+	if (gameDataDir.empty())
+		gameDataDir = Config["GameDataPath"];
+
+	if (gameDataDir.empty()) {
+		wxLogWarning("MO2: No game data directory configured");
+		return false;
+	}
+
+	mo2Profile = std::make_unique<MO2::Profile>();
+	if (!mo2Profile->Load(profilePath, modsDir, gameDataDir)) {
+		wxLogError("MO2: Failed to load profile from %s", profilePath);
+		mo2Profile.reset();
+		return false;
+	}
+
+	mo2Vfs = std::make_unique<MO2::VirtualFS>();
+	if (!mo2Vfs->Build(*mo2Profile)) {
+		wxLogError("MO2: Failed to build VFS");
+		mo2Vfs.reset();
+		mo2Profile.reset();
+		return false;
+	}
+
+	MO2::g_ActiveVFS = mo2Vfs.get();
+	return true;
+}
+#endif
+
 void BodySlideApp::InitArchives() {
 	// Auto-detect archives
 	FSManager::del();
@@ -331,12 +622,26 @@ void BodySlideApp::GetArchiveFiles(std::vector<std::string>& outList) {
 	wxString activatedFiles = Config[cp];
 
 	wxStringTokenizer tokenizer(activatedFiles, ";");
-	std::map<wxString, bool> fsearch;
+	std::map<wxString, bool> deactivated;
 	while (tokenizer.HasMoreTokens()) {
 		wxString val = tokenizer.GetNextToken().Trim(false);
 		val = val.Trim().MakeLower();
-		fsearch[val] = true;
+		deactivated[val] = true;
 	}
+
+#ifndef _WINDOWS
+	// If MO2 VFS is active, get archives from all mod folders
+	if (mo2Vfs) {
+		auto allArchives = mo2Vfs->GetAllArchives();
+		for (auto& archivePath : allArchives) {
+			wxString fileName = wxString::FromUTF8(archivePath).AfterLast('/').AfterLast('\\');
+			if (deactivated.find(fileName.Lower()) == deactivated.end())
+				outList.push_back(archivePath);
+		}
+		wxLogMessage("MO2: Loaded %zu of %zu archives via VFS", outList.size(), allArchives.size());
+		return;
+	}
+#endif
 
 	wxString dataDir = Config["GameDataPath"];
 	wxArrayString files;
@@ -344,10 +649,18 @@ void BodySlideApp::GetArchiveFiles(std::vector<std::string>& outList) {
 	wxDir::GetAllFiles(dataDir, &files, "*.bsa", wxDIR_FILES);
 	for (auto& f : files) {
 		f = f.AfterLast('/').AfterLast('\\');
-		if (fsearch.find(f.Lower()) == fsearch.end())
+		if (deactivated.find(f.Lower()) == deactivated.end())
 			outList.push_back((dataDir + f).ToUTF8().data());
 	}
 }
+
+#ifndef _WINDOWS
+std::vector<std::string> BodySlideApp::GetVFSArchiveList() const {
+	if (mo2Vfs)
+		return mo2Vfs->GetAllArchives();
+	return {};
+}
+#endif
 
 void BodySlideApp::LoadData() {
 	if (!sliderView)
@@ -363,6 +676,11 @@ void BodySlideApp::LoadData() {
 	}
 
 	sliderView->Freeze();
+#ifndef _WINDOWS
+	// Also hide slider scroll to prevent GTK size negotiation during population
+	if (sliderView->sliderScroll)
+		sliderView->sliderScroll->Show(false);
+#endif
 	sliderView->ClearOutfitList();
 	sliderView->ClearPresetList();
 	sliderView->ClearSliderGUI();
@@ -393,7 +711,47 @@ void BodySlideApp::LoadData() {
 	PopulateOutfitList(activeOutfit);
 
 	sliderView->Thaw();
+#ifndef _WINDOWS
+	// Re-show the slider scroll and do a single layout pass.
+	// We avoid sliderView->Layout() on GTK3 because it triggers
+	// expensive full GTK size negotiation for all ~1000 child widgets.
+	// The scroll window's own Layout + the pizza size_allocate fixup
+	// below is sufficient.
+	if (sliderView->sliderScroll) {
+		sliderView->sliderScroll->Show(true);
+		sliderView->sliderScroll->Layout();
+		sliderView->sliderScroll->FitInside();
+	}
+#else
 	sliderView->Layout();
+#endif
+
+#ifndef _WINDOWS
+	// GTK3: Force the wxPizza container to re-run its size_allocate handler,
+	// which iterates all children and gives them proper GTK allocations.
+	// Without this, children added to the sizer get wx-level positions but
+	// their GTK allocations stay at (-1,-1,1,1).
+	if (sliderView->sliderScroll) {
+		// Get the pizza widget (parent of any child) and force re-allocation
+		for (auto& sd : sliderView->sliderDisplays) {
+			if (sd.second && sd.second->sliderHi) {
+				GtkWidget* sliderGtk = static_cast<GtkWidget*>(sd.second->sliderHi->GetHandle());
+				if (sliderGtk) {
+					GtkWidget* pizza = gtk_widget_get_parent(sliderGtk);
+					if (pizza) {
+						GtkAllocation pizzaAlloc;
+						gtk_widget_get_allocation(pizza, &pizzaAlloc);
+						gtk_widget_size_allocate(pizza, &pizzaAlloc);
+					}
+				}
+				break;
+			}
+		}
+
+		sliderView->sliderScroll->Refresh(true);
+		sliderView->sliderScroll->Update();
+	}
+#endif
 }
 
 void BodySlideApp::CharHook(wxKeyEvent& event) {
@@ -510,7 +868,56 @@ int BodySlideApp::CreateSetSliders(const std::string& outfit) {
 		activeSet.Clear();
 		sliderManager.ClearSliders();
 		if (!sliderDoc.GetSet(outfit, activeSet)) {
-			activeSet.SetBaseDataPath(GetProjectPath() + PathSepStr + "ShapeData");
+			// Determine ShapeData path: use the directory containing the .osp file
+			// For mod-sourced files, this resolves to moddir/CalienteTools/BodySlide/ShapeData
+			std::string sourceFile = outfitNameSource[outfit];
+			wxFileName sourceFN(wxString::FromUTF8(sourceFile));
+			wxString sourceDir = sourceFN.GetPath();
+			// The .osp is in .../SliderSets/, ShapeData is a sibling directory
+			wxFileName parentDir(sourceDir);
+			parentDir.RemoveLastDir(); // go up from SliderSets/ to BodySlide/
+			std::string baseDataPath = std::string(parentDir.GetFullPath().ToUTF8()) + "ShapeData";
+
+			// Fall back: search all MO2 mod folders for the ShapeData
+#ifndef _WINDOWS
+			baseDataPath = PlatformUtil::ResolveCaseInsensitivePath(baseDataPath);
+#endif
+			if (!wxDirExists(wxString::FromUTF8(baseDataPath))) {
+#ifndef _WINDOWS
+				if (mo2Vfs && mo2Profile) {
+					std::string bsSubdir = "Tools/BodySlide";
+					if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+						bsSubdir = "CalienteTools/BodySlide";
+
+					// Get the datafolder from the active set to verify it exists
+					std::string dataFolder = activeSet.GetDefaultDataFolder();
+					auto enabledMods = mo2Profile->EnabledMods();
+					// Search in reverse priority order (highest priority first)
+					for (int i = static_cast<int>(enabledMods.size()) - 1; i >= 0; i--) {
+						namespace fs = std::filesystem;
+						fs::path candidate = enabledMods[i]->path / bsSubdir / "ShapeData";
+						if (!dataFolder.empty()) {
+							fs::path fullCheck = candidate / dataFolder;
+							if (fs::exists(fullCheck) && fs::is_directory(fullCheck)) {
+								baseDataPath = candidate.string();
+								break;
+							}
+						}
+						else if (fs::exists(candidate) && fs::is_directory(candidate)) {
+							baseDataPath = candidate.string();
+							break;
+						}
+					}
+				}
+#endif
+				// Final fallback to project path
+				if (!wxDirExists(wxString::FromUTF8(baseDataPath))) {
+					wxLogMessage("ShapeData not found, falling back to project path");
+					baseDataPath = GetProjectPath() + PathSepStr + "ShapeData";
+				}
+			}
+
+			activeSet.SetBaseDataPath(baseDataPath);
 			sliderManager.AddSlidersInSet(activeSet);
 			DisplayActiveSet();
 		}
@@ -547,8 +954,35 @@ int BodySlideApp::LoadSliderSets() {
 	outFileCount.clear();
 
 	wxArrayString files;
-	wxDir::GetAllFiles(wxString::FromUTF8(GetProjectPath()) + "/SliderSets", &files, "*.osp");
-	wxDir::GetAllFiles(wxString::FromUTF8(GetProjectPath()) + "/SliderSets", &files, "*.xml");
+#ifndef _WINDOWS
+	wxString sliderSetsPath = wxString::FromUTF8(PlatformUtil::ResolveCaseInsensitivePath(GetProjectPath() + "/SliderSets"));
+#else
+	wxString sliderSetsPath = wxString::FromUTF8(GetProjectPath()) + "/SliderSets";
+#endif
+	wxDir::GetAllFiles(sliderSetsPath, &files, "*.osp");
+	wxDir::GetAllFiles(sliderSetsPath, &files, "*.xml");
+
+#ifndef _WINDOWS
+	// Also scan MO2 mod folders for BodySlide slider sets
+	if (mo2Vfs && mo2Profile) {
+		// Determine the BodySlide subfolder name based on game
+		std::string bsSubdir = "Tools/BodySlide";
+		if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+			bsSubdir = "CalienteTools/BodySlide";
+
+		auto enabledMods = mo2Profile->EnabledMods();
+		for (auto* mod : enabledMods) {
+			namespace fs = std::filesystem;
+			fs::path sliderSetsDir = mod->path / bsSubdir / "SliderSets";
+			if (fs::exists(sliderSetsDir) && fs::is_directory(sliderSetsDir)) {
+				wxDir::GetAllFiles(wxString::FromUTF8(sliderSetsDir.string()), &files, "*.osp");
+				wxDir::GetAllFiles(wxString::FromUTF8(sliderSetsDir.string()), &files, "*.xml");
+			}
+		}
+
+		wxLogMessage("MO2: Found %zu total slider set files (including mod folders)", static_cast<size_t>(files.size()));
+	}
+#endif
 
 	bool filterHasZaps = false;
 
@@ -559,45 +993,73 @@ int BodySlideApp::LoadSliderSets() {
 			filterHasZaps = menuFilterHasZaps->IsChecked();
 	}
 
+	// Parse slider set files in parallel
+	struct SliderSetParseResult {
+		std::string fileName;
+		std::vector<std::string> outfitNames;
+		std::vector<std::string> zappedOutfits;
+		std::map<std::string, std::string> outFilePaths; // outfit -> outFilePath
+	};
+
+	std::vector<std::future<SliderSetParseResult>> futures;
+	futures.reserve(files.size());
+
 	for (auto& file : files) {
 		std::string fileName{file.ToUTF8()};
+		futures.push_back(std::async(std::launch::async, [fileName, filterHasZaps]() -> SliderSetParseResult {
+			SliderSetParseResult result;
+			result.fileName = fileName;
 
-		SliderSetFile sliderDoc;
-		sliderDoc.Open(fileName);
-		if (sliderDoc.fail())
-			continue;
+			SliderSetFile sliderDoc;
+			sliderDoc.Open(fileName);
+			if (sliderDoc.fail())
+				return result;
 
-		std::string outFilePath;
-		std::vector<std::string> outfitNames;
-		sliderDoc.GetSetNamesUnsorted(outfitNames, false);
-		for (auto& o : outfitNames) {
-			if (outfitNameSource.find(o) != outfitNameSource.end())
-				continue;
+			sliderDoc.GetSetNamesUnsorted(result.outfitNames, false);
 
-			outfitNameSource[o] = fileName;
-			outfitNameOrder.push_back(o);
-
-			if (filterHasZaps) {
-				bool hasZaps = false;
-
-				SliderSet sliderSet;
-				if (sliderDoc.GetSet(o, sliderSet) == 0) {
-					for (size_t s = 0; s < sliderSet.size(); s++) {
-						auto& slider = sliderSet[s];
-						if (slider.bZap && !slider.bHidden) {
-							hasZaps = true;
-							break;
+			for (auto& o : result.outfitNames) {
+				if (filterHasZaps) {
+					SliderSet sliderSet;
+					if (sliderDoc.GetSet(o, sliderSet) == 0) {
+						for (size_t s = 0; s < sliderSet.size(); s++) {
+							auto& slider = sliderSet[s];
+							if (slider.bZap && !slider.bHidden) {
+								result.zappedOutfits.push_back(o);
+								break;
+							}
 						}
 					}
 				}
 
-				if (hasZaps)
-					outfitHasZaps.push_back(o);
+				std::string outFilePath;
+				sliderDoc.GetSetOutputFilePath(o, outFilePath);
+				if (!outFilePath.empty())
+					result.outFilePaths[o] = outFilePath;
 			}
 
-			sliderDoc.GetSetOutputFilePath(o, outFilePath);
-			if (!outFilePath.empty())
-				outFileCount[outFilePath].push_back(o);
+			return result;
+		}));
+	}
+
+	// Merge results sequentially to preserve file priority order
+	for (auto& f : futures) {
+		auto result = f.get();
+		for (auto& o : result.outfitNames) {
+			if (outfitNameSource.find(o) != outfitNameSource.end())
+				continue;
+
+			outfitNameSource[o] = result.fileName;
+			outfitNameOrder.push_back(o);
+		}
+
+		for (auto& z : result.zappedOutfits) {
+			if (outfitNameSource[z] == result.fileName)
+				outfitHasZaps.push_back(z);
+		}
+
+		for (auto& [outfit, outFilePath] : result.outFilePaths) {
+			if (outfitNameSource[outfit] == result.fileName)
+				outFileCount[outFilePath].push_back(outfit);
 		}
 	}
 
@@ -617,6 +1079,10 @@ void BodySlideApp::ActivateOutfit(const std::string& outfitName) {
 
 	BodySlideConfig.SetValue("SelectedOutfit", outfitName);
 	sliderView->Freeze();
+#ifndef _WINDOWS
+	if (sliderView->sliderScroll)
+		sliderView->sliderScroll->Show(false);
+#endif
 
 	sliderView->ClearPresetList();
 	sliderView->ClearSliderGUI();
@@ -639,9 +1105,38 @@ void BodySlideApp::ActivateOutfit(const std::string& outfitName) {
 	ActivatePreset(activePreset, false);
 	InitPreview();
 
+#ifndef _WINDOWS
+	sliderView->Thaw();
+	// GTK3: Re-show the slider scroll and do targeted layout.
+	// We avoid sliderView->Layout() on GTK3 because it triggers
+	// expensive full GTK size negotiation for all child widgets.
+	if (sliderView->sliderScroll) {
+		sliderView->sliderScroll->Show(true);
+		sliderView->sliderScroll->Layout();
+		sliderView->sliderScroll->FitInside();
+
+		// Force pizza's size_allocate to update child positions.
+		for (auto& sd : sliderView->sliderDisplays) {
+			if (sd.second && sd.second->sliderHi) {
+				GtkWidget* sliderGtk = static_cast<GtkWidget*>(sd.second->sliderHi->GetHandle());
+				if (sliderGtk) {
+					GtkWidget* pizza = gtk_widget_get_parent(sliderGtk);
+					if (pizza) {
+						GtkAllocation pizzaAlloc;
+						gtk_widget_get_allocation(pizza, &pizzaAlloc);
+						gtk_widget_size_allocate(pizza, &pizzaAlloc);
+					}
+				}
+				break;
+			}
+		}
+	}
+	sliderView->Refresh();
+#else
+	sliderView->Thaw();
 	sliderView->Layout();
 	sliderView->Refresh();
-	sliderView->Thaw();
+#endif
 	wxLogMessage("Finished activating set '%s'.", outfitName);
 }
 
@@ -1243,10 +1738,13 @@ void BodySlideApp::InitPreview() {
 		previewBaseNif = new NifFile();
 		PreviewMod.Clear();
 
+		wxLogMessage("Preview: Loading NIF from '%s'", inputFileName);
 		std::fstream file;
 		PlatformUtil::OpenFileStream(file, inputFileName, std::ios::in | std::ios::binary);
-		if (previewBaseNif->Load(file))
+		if (previewBaseNif->Load(file)) {
+			wxLogError("Preview: Failed to load NIF '%s'", inputFileName);
 			return;
+		}
 
 		PreviewMod.CopyFrom(*previewBaseNif);
 
@@ -1575,6 +2073,41 @@ bool BodySlideApp::SetDefaultConfig() {
 			}
 		}
 	}
+#else
+	// On Linux, try to auto-detect MO2/Fluorine instances
+	if (Config["MO2ProfilePath"].empty()) {
+		auto instances = MO2::AutoDetect::FindInstances();
+		for (auto& inst : instances) {
+			int gameIdx = MO2::AutoDetect::MapGameName(inst.gameName);
+			if (gameIdx == static_cast<int>(targetGame)) {
+				wxLogMessage("MO2: Auto-detected %s instance at %s", inst.gameName, inst.instanceDir.string());
+
+				// Set MO2 config from detected instance
+				std::string profileDir;
+				if (!inst.activeProfile.empty() && !inst.profiles.empty()) {
+					profileDir = (inst.instanceDir / "profiles" / inst.activeProfile).string();
+				}
+				else if (!inst.profiles.empty()) {
+					profileDir = (inst.instanceDir / "profiles" / inst.profiles.front()).string();
+				}
+
+				if (!profileDir.empty()) {
+					Config.SetDefaultValue("MO2ProfilePath", profileDir);
+					Config.SetDefaultValue("MO2ModsDir", inst.modsDir.string());
+					Config.SetDefaultValue("MO2GameDataDir", inst.gameDataDir.string());
+
+					if (Config["GameDataPath"].empty())
+						Config.SetDefaultValue("GameDataPath", inst.gameDataDir.string());
+				}
+				break;
+			}
+		}
+	}
+
+	// Initialize MO2 VFS if configured
+	if (!Config["MO2ProfilePath"].empty()) {
+		InitMO2Profile();
+	}
 #endif
 
 	if (Config["GameDataPath"].empty()) {
@@ -1846,7 +2379,27 @@ void BodySlideApp::InitLanguage() {
 
 void BodySlideApp::LoadAllCategories() {
 	wxLogMessage("Loading all slider categories...");
+#ifndef _WINDOWS
+	cCollection.LoadCategories(PlatformUtil::ResolveCaseInsensitivePath(GetProjectPath() + "/SliderCategories"));
+#else
 	cCollection.LoadCategories(GetProjectPath() + "/SliderCategories");
+#endif
+
+#ifndef _WINDOWS
+	if (mo2Vfs && mo2Profile) {
+		std::string bsSubdir = "Tools/BodySlide";
+		if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+			bsSubdir = "CalienteTools/BodySlide";
+
+		auto enabledMods = mo2Profile->EnabledMods();
+		for (auto* mod : enabledMods) {
+			namespace fs = std::filesystem;
+			fs::path catDir = mod->path / bsSubdir / "SliderCategories";
+			if (fs::exists(catDir) && fs::is_directory(catDir))
+				cCollection.LoadCategories(catDir.string());
+		}
+	}
+#endif
 }
 
 void BodySlideApp::SetPresetGroups(const std::string& setName) {
@@ -1876,7 +2429,28 @@ void BodySlideApp::SetPresetGroups(const std::string& setName) {
 
 void BodySlideApp::LoadAllGroups() {
 	wxLogMessage("Loading all slider groups...");
+	gCollection.Clear();
+#ifndef _WINDOWS
+	gCollection.LoadGroups(PlatformUtil::ResolveCaseInsensitivePath(GetProjectPath() + "/SliderGroups"));
+#else
 	gCollection.LoadGroups(GetProjectPath() + "/SliderGroups");
+#endif
+
+#ifndef _WINDOWS
+	if (mo2Vfs && mo2Profile) {
+		std::string bsSubdir = "Tools/BodySlide";
+		if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+			bsSubdir = "CalienteTools/BodySlide";
+
+		auto enabledMods = mo2Profile->EnabledMods();
+		for (auto* mod : enabledMods) {
+			namespace fs = std::filesystem;
+			fs::path grpDir = mod->path / bsSubdir / "SliderGroups";
+			if (fs::exists(grpDir) && fs::is_directory(grpDir))
+				gCollection.LoadGroups(grpDir.string());
+		}
+	}
+#endif
 
 	ungroupedOutfits.clear();
 	for (auto& o : outfitNameSource) {
@@ -1900,6 +2474,18 @@ void BodySlideApp::GetAllGroupNames(std::vector<std::string>& outGroups) {
 	std::set<std::string> gNames;
 	gCollection.GetAllGroups(gNames);
 	outGroups.assign(gNames.begin(), gNames.end());
+}
+
+std::map<std::string, std::vector<std::string>> BodySlideApp::GetAllGroupData() {
+	std::map<std::string, std::vector<std::string>> result;
+	std::set<std::string> gNames;
+	gCollection.GetAllGroups(gNames);
+	for (auto& name : gNames) {
+		std::vector<std::string> members;
+		gCollection.GetGroupMembers(name, members);
+		result[name] = std::move(members);
+	}
+	return result;
 }
 
 int BodySlideApp::SaveGroupList(const std::string& fileName, const std::string& groupName) {
@@ -2106,7 +2692,27 @@ void BodySlideApp::LoadPresets(const std::string& sliderSet) {
 				groups_and_aliases.push_back(ag.first);
 	}
 
+#ifndef _WINDOWS
+	sliderManager.LoadPresets(PlatformUtil::ResolveCaseInsensitivePath(GetProjectPath() + "/SliderPresets"), outfit, groups_and_aliases, groups_and_aliases.empty());
+#else
 	sliderManager.LoadPresets(GetProjectPath() + "/SliderPresets", outfit, groups_and_aliases, groups_and_aliases.empty());
+#endif
+
+#ifndef _WINDOWS
+	if (mo2Vfs && mo2Profile) {
+		std::string bsSubdir = "Tools/BodySlide";
+		if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+			bsSubdir = "CalienteTools/BodySlide";
+
+		auto enabledMods = mo2Profile->EnabledMods();
+		for (auto* mod : enabledMods) {
+			namespace fs = std::filesystem;
+			fs::path presetDir = mod->path / bsSubdir / "SliderPresets";
+			if (fs::exists(presetDir) && fs::is_directory(presetDir))
+				sliderManager.LoadPresets(presetDir.string(), outfit, groups_and_aliases, groups_and_aliases.empty());
+		}
+	}
+#endif
 }
 
 int BodySlideApp::BuildBodies(bool localPath, bool clean, bool tri, bool forceNormals) {
@@ -2574,7 +3180,7 @@ int BodySlideApp::BuildListBodies(
 					return;
 				}
 
-				// Only enforce the �radio per level� rule for level-2 items:
+				// Only enforce the �radio per level� rule for level-2 items:
 				checkBoxReverting = true;
 
 				auto checkedState = treeListCtrl->GetCheckedState(item);
@@ -2637,7 +3243,7 @@ int BodySlideApp::BuildListBodies(
 										treeListCtrl->CheckItem(level2, wxCheckBoxState::wxCHK_UNCHECKED);
 								}
 							}
-							// else: no match found, do nothing � keep existing checks
+							// else: no match found, do nothing � keep existing checks
 						}
 					}
 				});
@@ -2736,7 +3342,44 @@ int BodySlideApp::BuildListBodies(
 			return;
 		}
 
-		currentSet.SetBaseDataPath(GetProjectPath() + PathSepStr + "ShapeData");
+		// Derive ShapeData path from the .osp source file location
+		{
+			wxFileName sourceFN(wxString::FromUTF8(outfitNameSource[outfit]));
+			wxFileName parentDir(sourceFN.GetPath());
+			parentDir.RemoveLastDir();
+			std::string baseDataPath = std::string(parentDir.GetFullPath().ToUTF8()) + "ShapeData";
+#ifndef _WINDOWS
+			baseDataPath = PlatformUtil::ResolveCaseInsensitivePath(baseDataPath);
+#endif
+			if (!wxDirExists(wxString::FromUTF8(baseDataPath))) {
+#ifndef _WINDOWS
+				if (mo2Vfs && mo2Profile) {
+					std::string bsSubdir = "Tools/BodySlide";
+					if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+						bsSubdir = "CalienteTools/BodySlide";
+					std::string dataFolder = currentSet.GetDefaultDataFolder();
+					auto enabledMods = mo2Profile->EnabledMods();
+					for (int i = static_cast<int>(enabledMods.size()) - 1; i >= 0; i--) {
+						namespace fs = std::filesystem;
+						fs::path candidate = enabledMods[i]->path / bsSubdir / "ShapeData";
+						if (!dataFolder.empty()) {
+							if (fs::exists(candidate / dataFolder) && fs::is_directory(candidate / dataFolder)) {
+								baseDataPath = candidate.string();
+								break;
+							}
+						}
+						else if (fs::exists(candidate) && fs::is_directory(candidate)) {
+							baseDataPath = candidate.string();
+							break;
+						}
+					}
+				}
+#endif
+				if (!wxDirExists(wxString::FromUTF8(baseDataPath)))
+					baseDataPath = GetProjectPath() + PathSepStr + "ShapeData";
+			}
+			currentSet.SetBaseDataPath(baseDataPath);
+		}
 
 		// ALT key
 		if (clean && custPath.empty()) {
@@ -3125,6 +3768,22 @@ void BodySlideApp::GroupBuild(const std::vector<std::string>& groupNames) {
 	std::vector<std::string> groups;
 	sliderManager.LoadPresets(GetProjectPath() + "/SliderPresets", "", groups, true);
 
+#ifndef _WINDOWS
+	if (mo2Vfs && mo2Profile) {
+		std::string bsSubdir = "Tools/BodySlide";
+		if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+			bsSubdir = "CalienteTools/BodySlide";
+
+		auto enabledMods = mo2Profile->EnabledMods();
+		for (auto* mod : enabledMods) {
+			namespace fs = std::filesystem;
+			fs::path presetDir = mod->path / bsSubdir / "SliderPresets";
+			if (fs::exists(presetDir) && fs::is_directory(presetDir))
+				sliderManager.LoadPresets(presetDir.string(), "", groups, true);
+		}
+	}
+#endif
+
 	std::map<std::string, std::string> failedOutfits;
 	int ret = BuildListBodies(outfits, failedOutfits, false, cmdTri, false, cmdTargetDir);
 
@@ -3232,6 +3891,13 @@ BodySlideFrame::BodySlideFrame(BodySlideApp* a, const wxSize& size)
 	presetChoice = (wxChoice*)FindWindowByName("presetChoice", this);
 	btnSavePreset = (wxButton*)FindWindowByName("btnSavePreset", this);
 
+#ifndef _WINDOWS
+	// GTK3/Wayland: GtkComboBox popup crashes with many items (>65535px surface).
+	// Replace native popup with a searchable dialog.
+	BindChoicePopupOverride(outfitChoice, this);
+	BindChoicePopupOverride(presetChoice, this);
+#endif
+
 	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/BatchBuild.xrc");
 	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/Settings.xrc");
 	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/About.xrc");
@@ -3299,7 +3965,20 @@ BodySlideFrame::BodySlideFrame(BodySlideApp* a, const wxSize& size)
 		sliderScroll->SetFocusIgnoringChildren();
 		sliderScroll->Bind(wxEVT_ENTER_WINDOW, &BodySlideFrame::OnEnterSliderWindow, this);
 
-		sliderLayout = (wxFlexGridSizer*)sliderScroll->GetSizer();
+		// On GTK3, the XRC-created FlexGridSizer may not apply growable columns correctly.
+		// Replace it with a programmatically created one.
+		wxSizer* xrcSizer = sliderScroll->GetSizer();
+#ifndef _WINDOWS
+		if (xrcSizer) {
+			sliderScroll->SetSizer(nullptr, true); // delete old sizer
+		}
+		sliderLayout = new wxFlexGridSizer(6, 0, 0);
+		sliderLayout->AddGrowableCol(1, 1);
+		sliderLayout->AddGrowableCol(4, 1);
+		sliderScroll->SetSizer(sliderLayout);
+#else
+		sliderLayout = (wxFlexGridSizer*)xrcSizer;
+#endif
 	}
 
 	wxString val = BodySlideConfig["LastGroupFilter"];
@@ -3344,10 +4023,14 @@ BodySlideFrame::BodySlideFrame(BodySlideApp* a, const wxSize& size)
 	}
 
 	// Create initial slider pool
+	// On GTK3, pre-created hidden widgets never properly realize their GDK drawable,
+	// so skip pool pre-allocation and let sliders be created fresh on demand.
+#ifdef _WINDOWS
 	if (sliderScroll && sliderLayout) {
 		const size_t minSliderPoolSize = 100;
 		sliderPool.CreatePool(minSliderPoolSize, sliderScroll, sliderLayout);
 	}
+#endif
 
 	// Set up accelerator entries
 	wxAcceleratorEntry entries[5];
@@ -3379,8 +4062,9 @@ void BodySlideFrame::OnEnterClose(wxKeyEvent& event) {
 
 void BodySlideFrame::OnEnterSliderWindow(wxMouseEvent& event) {
 	if (this->IsActive()) {
-		if (!this->FindFocus()->IsKindOf(wxClassInfo::FindClass("wxTextCtrl")) &&
-			!this->FindFocus()->IsKindOf(wxClassInfo::FindClass("wxSearchCtrl"))) {
+		wxWindow* focused = this->FindFocus();
+		if (!focused || (!focused->IsKindOf(wxClassInfo::FindClass("wxTextCtrl")) &&
+			!focused->IsKindOf(wxClassInfo::FindClass("wxSearchCtrl")))) {
 			wxScrolledWindow* sw = (wxScrolledWindow*)event.GetEventObject();
 			sw->SetFocusIgnoringChildren();
 		}
@@ -3392,12 +4076,15 @@ void BodySlideFrame::HideSlider(SliderDisplay* slider) {
 		return;
 
 	slider->zapCheckLo->Unbind(wxEVT_CHECKBOX, &BodySlideFrame::OnZapCheckChanged, this);
-	slider->sliderLo->Unbind(wxEVT_ERASE_BACKGROUND, &BodySlideFrame::OnEraseBackground, this);
 	slider->sliderReadoutLo->Disconnect(wxEVT_KILL_FOCUS, wxCommandEventHandler(BodySlideFrame::OnSliderReadoutChange), nullptr, this);
 
 	slider->zapCheckHi->Unbind(wxEVT_CHECKBOX, &BodySlideFrame::OnZapCheckChanged, this);
-	slider->sliderHi->Unbind(wxEVT_ERASE_BACKGROUND, &BodySlideFrame::OnEraseBackground, this);
 	slider->sliderReadoutHi->Disconnect(wxEVT_KILL_FOCUS, wxCommandEventHandler(BodySlideFrame::OnSliderReadoutChange), nullptr, this);
+
+#ifdef _WINDOWS
+	slider->sliderLo->Unbind(wxEVT_ERASE_BACKGROUND, &BodySlideFrame::OnEraseBackground, this);
+	slider->sliderHi->Unbind(wxEVT_ERASE_BACKGROUND, &BodySlideFrame::OnEraseBackground, this);
+#endif
 
 	slider->Show(false);
 }
@@ -3409,7 +4096,19 @@ void BodySlideFrame::ShowLowColumn(bool show) {
 		XRCCTRL(*this, "lblSingleWt", wxStaticText)->Hide();
 		XRCCTRL(*this, "btnLowToHigh", wxButton)->Show();
 		XRCCTRL(*this, "btnHighToLow", wxButton)->Show();
+#ifndef _WINDOWS
+		// Reset growable columns for 6-column layout
+		// Remove existing growable cols safely, then re-add for 6-col mode
+		if (sliderLayout->IsColGrowable(1))
+			sliderLayout->RemoveGrowableCol(1);
+		if (sliderLayout->IsColGrowable(4))
+			sliderLayout->RemoveGrowableCol(4);
 		sliderLayout->SetCols(6);
+		sliderLayout->AddGrowableCol(1, 1);
+		sliderLayout->AddGrowableCol(4, 1);
+#else
+		sliderLayout->SetCols(6);
+#endif
 	}
 	else {
 		XRCCTRL(*this, "lblLowWt", wxStaticText)->Hide();
@@ -3417,7 +4116,17 @@ void BodySlideFrame::ShowLowColumn(bool show) {
 		XRCCTRL(*this, "lblSingleWt", wxStaticText)->Show();
 		XRCCTRL(*this, "btnLowToHigh", wxButton)->Hide();
 		XRCCTRL(*this, "btnHighToLow", wxButton)->Hide();
+#ifndef _WINDOWS
+		// Reset growable columns for 3-column layout (col 4 doesn't exist in 3-col mode)
+		if (sliderLayout->IsColGrowable(1))
+			sliderLayout->RemoveGrowableCol(1);
+		if (sliderLayout->IsColGrowable(4))
+			sliderLayout->RemoveGrowableCol(4);
 		sliderLayout->SetCols(3);
+		sliderLayout->AddGrowableCol(1, 1);
+#else
+		sliderLayout->SetCols(3);
+#endif
 	}
 }
 
@@ -3450,12 +4159,16 @@ void BodySlideFrame::AddSliderGUI(const std::string& name, const std::string& di
 		return;
 
 	sd->zapCheckLo->Bind(wxEVT_CHECKBOX, &BodySlideFrame::OnZapCheckChanged, this);
-	sd->sliderLo->Bind(wxEVT_ERASE_BACKGROUND, &BodySlideFrame::OnEraseBackground, this);
 	sd->sliderReadoutLo->Connect(wxEVT_KILL_FOCUS, wxCommandEventHandler(BodySlideFrame::OnSliderReadoutChange), nullptr, this);
 
 	sd->zapCheckHi->Bind(wxEVT_CHECKBOX, &BodySlideFrame::OnZapCheckChanged, this);
-	sd->sliderHi->Bind(wxEVT_ERASE_BACKGROUND, &BodySlideFrame::OnEraseBackground, this);
 	sd->sliderReadoutHi->Connect(wxEVT_KILL_FOCUS, wxCommandEventHandler(BodySlideFrame::OnSliderReadoutChange), nullptr, this);
+
+#ifdef _WINDOWS
+	// Suppress erase background to reduce flicker on Windows
+	sd->sliderLo->Bind(wxEVT_ERASE_BACKGROUND, &BodySlideFrame::OnEraseBackground, this);
+	sd->sliderHi->Bind(wxEVT_ERASE_BACKGROUND, &BodySlideFrame::OnEraseBackground, this);
+#endif
 
 	if (!sd->isShown)
 		sd->Show();
@@ -3497,8 +4210,70 @@ void BodySlideFrame::PopulateOutfitList(const wxArrayString& items, const wxStri
 	if (!outfitChoice)
 		return;
 
-	outfitChoice->Clear();
-	outfitChoice->Append(items);
+	// Skip expensive Clear+Append if the list hasn't actually changed.
+	// On GTK3, GtkComboBox model rebuild for thousands of items is very slow.
+	bool needsRebuild = false;
+	if (static_cast<size_t>(outfitChoice->GetCount()) != items.size()) {
+		needsRebuild = true;
+	}
+	else {
+		// Quick check: compare first, last, and middle items
+		size_t n = items.size();
+		if (n > 0) {
+			if (outfitChoice->GetString(0) != items[0] ||
+				outfitChoice->GetString(n - 1) != items[n - 1])
+				needsRebuild = true;
+			if (!needsRebuild && n > 2 && outfitChoice->GetString(n / 2) != items[n / 2])
+				needsRebuild = true;
+		}
+	}
+
+	if (needsRebuild) {
+#ifndef _WINDOWS
+		// GTK optimization: detach the model from GtkComboBox, modify it
+		// directly via GTK APIs, then reattach. GtkComboBox recalculates
+		// popup sizing on every row-inserted/row-deleted signal. With
+		// thousands of items, deferred processing causes a multi-second
+		// UI freeze. Detaching suppresses all combo signals during bulk ops.
+		GtkWidget* gtkCombo = static_cast<GtkWidget*>(outfitChoice->GetHandle());
+		GtkTreeModel* model = gtk_combo_box_get_model(GTK_COMBO_BOX(gtkCombo));
+		GtkListStore* store = GTK_LIST_STORE(model);
+
+		// Keep model alive while detached
+		g_object_ref(model);
+		gtk_combo_box_set_model(GTK_COMBO_BOX(gtkCombo), nullptr);
+
+		// Clear and repopulate using GTK API directly (not wx)
+		gtk_list_store_clear(store);
+
+		// Find text column — wxChoice on GTK typically uses column 0
+		int textCol = 0;
+		int nCols = gtk_tree_model_get_n_columns(model);
+		for (int c = 0; c < nCols; c++) {
+			if (gtk_tree_model_get_column_type(model, c) == G_TYPE_STRING) {
+				textCol = c;
+				break;
+			}
+		}
+
+		GtkTreeIter iter;
+		for (size_t i = 0; i < items.size(); i++) {
+			gtk_list_store_append(store, &iter);
+			gtk_list_store_set(store, &iter, textCol, items[i].utf8_str().data(), -1);
+		}
+
+		// Reattach — one recalculation
+		gtk_combo_box_set_model(GTK_COMBO_BOX(gtkCombo), model);
+		g_object_unref(model);
+		outfitChoice->InvalidateBestSize();
+#else
+		outfitChoice->Freeze();
+		outfitChoice->Clear();
+		outfitChoice->Append(items);
+		outfitChoice->Thaw();
+#endif
+	}
+
 	if (!outfitChoice->SetStringSelection(selectItem)) {
 		int i = wxNOT_FOUND;
 		if (selectItem.empty())
@@ -3697,7 +4472,9 @@ void BodySlideFrame::OnPresetFilterChanged(wxCommandEvent& WXUNUSED(event)) {
 }
 
 void BodySlideFrame::DoFilterSliders() {
+#ifdef _WINDOWS
 	sliderScroll->Freeze();
+#endif
 
 	wxString filterStr = sliderFilter->GetValue();
 	filterStr.MakeLower();
@@ -3791,9 +4568,30 @@ void BodySlideFrame::DoFilterSliders() {
 		sliderCategory.second->Show(showCat);
 	}
 
+#ifdef _WINDOWS
 	sliderScroll->Thaw();
+#endif
 	sliderScroll->Layout();
 	sliderScroll->FitInside();
+#ifndef _WINDOWS
+	// GTK3: Force pizza to re-allocate children after layout change.
+	// Do NOT use gtk_widget_show_all() here — it recursively shows hidden widgets
+	// (e.g., low-side sliders in oneSize mode, inactive zap checkboxes) causing overlaps.
+	for (auto& sd : sliderDisplays) {
+		if (sd.second && sd.second->isShown && sd.second->sliderHi) {
+			GtkWidget* sliderGtk = static_cast<GtkWidget*>(sd.second->sliderHi->GetHandle());
+			if (sliderGtk) {
+				GtkWidget* pizza = gtk_widget_get_parent(sliderGtk);
+				if (pizza) {
+					GtkAllocation pizzaAlloc;
+					gtk_widget_get_allocation(pizza, &pizzaAlloc);
+					gtk_widget_size_allocate(pizza, &pizzaAlloc);
+				}
+			}
+			break;
+		}
+	}
+#endif
 }
 
 void BodySlideFrame::OnCategoryCheckChanged(wxCommandEvent& event) {
@@ -3925,10 +4723,16 @@ void BodySlideFrame::OnZapCheckChanged(wxCommandEvent& event) {
 	wxEndBusyCursor();
 }
 
-void BodySlideFrame::OnEraseBackground(wxEraseEvent& WXUNUSED(event)) {
+void BodySlideFrame::OnEraseBackground(wxEraseEvent& event) {
+#ifdef _WINDOWS
+	// Suppress erase to reduce flicker on Windows
 	int i = 0;
 	i++;
 	return;
+#else
+	// On GTK3, suppressing erase prevents slider rendering
+	event.Skip();
+#endif
 }
 
 void BodySlideFrame::OnDelayLoad(wxTimerEvent& WXUNUSED(event)) {
@@ -4131,8 +4935,9 @@ void BodySlideFrame::OnGroupManager(wxCommandEvent& WXUNUSED(event)) {
 	std::vector<std::string> outfits;
 	app->GetOutfits(outfits);
 
-	GroupManager gm(this, outfits);
+	GroupManager gm(this, outfits, app->GetAllGroupData());
 	gm.ShowModal();
+	app->LoadAllGroups();
 	app->LoadPresets("");
 }
 
@@ -4425,8 +5230,19 @@ void BodySlideFrame::SettingsFillDataFiles(wxCheckListBox* dataFileList, wxStrin
 	}
 
 	wxArrayString files;
-	wxDir::GetAllFiles(dataDir, &files, "*.ba2", wxDIR_FILES);
-	wxDir::GetAllFiles(dataDir, &files, "*.bsa", wxDIR_FILES);
+#ifndef _WINDOWS
+	if (app->HasVFS()) {
+		auto vfsArchives = app->GetVFSArchiveList();
+		for (auto& archivePath : vfsArchives)
+			files.Add(wxString::FromUTF8(archivePath));
+	}
+	else
+#endif
+	{
+		wxDir::GetAllFiles(dataDir, &files, "*.ba2", wxDIR_FILES);
+		wxDir::GetAllFiles(dataDir, &files, "*.bsa", wxDIR_FILES);
+	}
+
 	for (auto& file : files) {
 		file = file.AfterLast('/').AfterLast('\\');
 		dataFileList->Insert(file, dataFileList->GetCount());
@@ -4439,9 +5255,18 @@ void BodySlideFrame::SettingsFillDataFiles(wxCheckListBox* dataFileList, wxStrin
 void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 	wxDialog* settings = wxXmlResource::Get()->LoadDialog(this, "dlgSettings");
 	if (settings) {
-		settings->SetSize(settings->FromDIP(wxSize(525, -1)));
-		settings->SetMinSize(settings->FromDIP(wxSize(525, -1)));
+		settings->SetSize(settings->FromDIP(wxSize(525, 700)));
+		settings->SetMinSize(settings->FromDIP(wxSize(525, 400)));
 		settings->CenterOnParent();
+
+		// Set up the scrolled window - cap virtual size to avoid GDK >65535px crash
+		wxScrolledWindow* scrollWin = XRCCTRL(*settings, "settingsScrollWin", wxScrolledWindow);
+		if (scrollWin) {
+			scrollWin->SetScrollRate(0, 10);
+			scrollWin->GetSizer()->Layout();
+			wxSize bestSize = scrollWin->GetSizer()->GetMinSize();
+			scrollWin->SetVirtualSize(bestSize.GetWidth(), std::min(bestSize.GetHeight(), 4000));
+		}
 
 		wxCollapsiblePane* advancedPane = XRCCTRL(*settings, "advancedPane", wxCollapsiblePane);
 		advancedPane->Bind(wxEVT_COLLAPSIBLEPANE_CHANGED, [&settings](wxCommandEvent&) { settings->Fit(); });
@@ -4532,6 +5357,88 @@ void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 
 		choiceTargetGame->Bind(wxEVT_CHOICE, &BodySlideFrame::OnChooseTargetGame, this);
 
+#ifndef _WINDOWS
+		// MO2/Fluorine settings
+		wxCheckBox* cbUseMO2 = XRCCTRL(*settings, "cbUseMO2", wxCheckBox);
+		cbUseMO2->SetValue(Config.GetBoolValue("MO2/Enabled"));
+
+		wxDirPickerCtrl* dpMO2Instance = XRCCTRL(*settings, "dpMO2Instance", wxDirPickerCtrl);
+		dpMO2Instance->SetPath(wxString::FromUTF8(Config["MO2/InstancePath"]));
+
+		wxChoice* choiceMO2Profile = XRCCTRL(*settings, "choiceMO2Profile", wxChoice);
+
+		// Helper to populate profile list from instance path
+		auto populateMO2Profiles = [&](const wxString& instancePath) {
+			choiceMO2Profile->Clear();
+			if (instancePath.IsEmpty())
+				return;
+			std::string instDir = instancePath.ToStdString();
+			std::string profilesDir = instDir + "/profiles";
+			if (std::filesystem::exists(profilesDir) && std::filesystem::is_directory(profilesDir)) {
+				for (auto& entry : std::filesystem::directory_iterator(profilesDir)) {
+					if (entry.is_directory()) {
+						std::string modlistPath = (entry.path() / "modlist.txt").string();
+						if (std::filesystem::exists(modlistPath))
+							choiceMO2Profile->Append(wxString::FromUTF8(entry.path().filename().string()));
+					}
+				}
+			}
+		};
+
+		// Populate profiles for current instance path
+		populateMO2Profiles(dpMO2Instance->GetPath());
+
+		// Select current profile
+		wxString curProfile = wxString::FromUTF8(Config["MO2/Profile"]);
+		if (!curProfile.IsEmpty())
+			choiceMO2Profile->SetStringSelection(curProfile);
+
+		// Auto-detect button handler
+		wxButton* btnMO2Detect = XRCCTRL(*settings, "btnMO2Detect", wxButton);
+		btnMO2Detect->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+			auto instances = MO2::AutoDetect::FindInstances();
+			if (instances.empty()) {
+				wxMessageBox("No MO2/Fluorine instances found.", "Auto-Detect", wxICON_INFORMATION);
+				return;
+			}
+
+			// If multiple instances, let user choose
+			wxArrayString choices;
+			for (auto& inst : instances)
+				choices.Add(wxString::FromUTF8(inst.gameName + " - " + inst.instanceDir.string()));
+
+			int sel = 0;
+			if (choices.size() > 1) {
+				wxSingleChoiceDialog dlg(settings, "Select an MO2/Fluorine instance:", "Auto-Detect", choices);
+				if (dlg.ShowModal() != wxID_OK)
+					return;
+				sel = dlg.GetSelection();
+			}
+
+			auto& inst = instances[sel];
+			dpMO2Instance->SetPath(wxString::FromUTF8(inst.instanceDir.string()));
+			cbUseMO2->SetValue(true);
+
+			// Populate and select profile
+			populateMO2Profiles(dpMO2Instance->GetPath());
+			if (!inst.activeProfile.empty())
+				choiceMO2Profile->SetStringSelection(wxString::FromUTF8(inst.activeProfile));
+			else if (choiceMO2Profile->GetCount() > 0)
+				choiceMO2Profile->SetSelection(0);
+
+			// Also update game data path if detected
+			if (!inst.gameDataDir.empty())
+				dpGameDataPath->SetPath(wxString::FromUTF8(inst.gameDataDir.string()));
+		});
+
+		// Update profiles when instance path changes
+		dpMO2Instance->Bind(wxEVT_DIRPICKER_CHANGED, [&](wxFileDirPickerEvent& evt) {
+			populateMO2Profiles(evt.GetPath());
+			if (choiceMO2Profile->GetCount() > 0)
+				choiceMO2Profile->SetSelection(0);
+		});
+#endif
+
 		if (settings->ShowModal() == wxID_OK) {
 			TargetGame targ = (TargetGame)choiceTargetGame->GetSelection();
 			Config.SetValue("TargetGame", targ);
@@ -4599,6 +5506,37 @@ void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 			Config.SetValue("Anim/DefaultSkeletonReference", skeletonFile.GetFullPath().ToUTF8().data());
 			Config.SetValue("Anim/SkeletonRootName", choiceSkeletonRoot->GetStringSelection().ToUTF8().data());
 
+#ifndef _WINDOWS
+			// Save MO2/Fluorine settings
+			Config.SetBoolValue("MO2/Enabled", cbUseMO2->IsChecked());
+			wxString mo2InstPath = dpMO2Instance->GetPath();
+			Config.SetValue("MO2/InstancePath", mo2InstPath.ToUTF8().data());
+
+			wxString mo2ProfileName = choiceMO2Profile->GetStringSelection();
+			Config.SetValue("MO2/Profile", mo2ProfileName.ToUTF8().data());
+
+			if (cbUseMO2->IsChecked() && !mo2InstPath.IsEmpty() && !mo2ProfileName.IsEmpty()) {
+				// Parse the MO2 ini to get mods dir and game data dir
+				std::string iniPath = mo2InstPath.ToStdString() + "/ModOrganizer.ini";
+				auto instances = MO2::AutoDetect::FindInstances();
+				for (auto& inst : instances) {
+					if (inst.instanceDir.string() == mo2InstPath.ToStdString()) {
+						Config.SetValue("MO2/ModsDir", inst.modsDir.string());
+						Config.SetValue("MO2/GameDataDir", inst.gameDataDir.string());
+						Config.SetValue("MO2/ProfilePath", (inst.instanceDir / "profiles" / mo2ProfileName.ToStdString()).string());
+						break;
+					}
+				}
+
+				// Re-initialize MO2 profile
+				app->InitMO2Profile();
+			}
+			else {
+				// Disable MO2 VFS
+				MO2::g_ActiveVFS = nullptr;
+			}
+#endif
+
 			Config.SaveConfig(Config["AppDir"] + "/Config.xml");
 			app->InitArchives();
 
@@ -4655,6 +5593,30 @@ void BodySlideFrame::OnSetSize(wxSizeEvent& event) {
 
 	BodySlideConfig.SetBoolValue("BodySlideFrame.maximized", maximized);
 	event.Skip();
+
+#ifndef _WINDOWS
+	// GTK3: Force pizza to re-allocate children after resize
+	if (sliderScroll) {
+		sliderScroll->Layout();
+		sliderScroll->FitInside();
+
+		// Force pizza's size_allocate to re-run with updated child positions
+		for (auto& sd : sliderDisplays) {
+			if (sd.second && sd.second->isShown && sd.second->sliderHi) {
+				GtkWidget* sliderGtk = static_cast<GtkWidget*>(sd.second->sliderHi->GetHandle());
+				if (sliderGtk) {
+					GtkWidget* pizza = gtk_widget_get_parent(sliderGtk);
+					if (pizza) {
+						GtkAllocation pizzaAlloc;
+						gtk_widget_get_allocation(pizza, &pizzaAlloc);
+						gtk_widget_size_allocate(pizza, &pizzaAlloc);
+					}
+				}
+				break;
+			}
+		}
+	}
+#endif
 }
 
 void BodySlideFrame::OnEditProject(wxCommandEvent& WXUNUSED(event)) {
@@ -4861,8 +5823,16 @@ bool SliderDisplay::Create(wxScrolledWindow* scrollWindow,
 		sliderLayout->Add(zapCheckLo, 0, wxALIGN_LEFT, 0);
 	}
 
+#ifdef _WINDOWS
 	sliderLo = new wxSlider(scrollWindow, wxID_ANY, 0, minValue, maxValue, wxDefaultPosition, wxSize(-1, scrollWindow->FromDIP(24)), wxSL_AUTOTICKS | wxSL_BOTTOM | wxSL_HORIZONTAL);
 	sliderLo->SetTickFreq(5);
+	sliderLo->SetMinSize(wxSize(-1, scrollWindow->FromDIP(24)));
+#else
+	sliderLo = new wxSlider(scrollWindow, wxID_ANY, 0, minValue, maxValue, wxDefaultPosition, wxSize(scrollWindow->FromDIP(100), scrollWindow->FromDIP(24)), wxSL_HORIZONTAL);
+	sliderLo->SetMinSize(wxSize(scrollWindow->FromDIP(100), scrollWindow->FromDIP(24)));
+	gtk_widget_set_size_request(static_cast<GtkWidget*>(sliderLo->GetHandle()), 100, 24);
+	ConnectSliderDraw(sliderLo);
+#endif
 	sliderLo->SetName(nameStr + "|LO");
 	sliderLo->Show(!oneSize && !isZap);
 
@@ -4888,8 +5858,16 @@ bool SliderDisplay::Create(wxScrolledWindow* scrollWindow,
 		sliderLayout->Add(zapCheckHi, 0, wxALIGN_LEFT, 0);
 	}
 
+#ifdef _WINDOWS
 	sliderHi = new wxSlider(scrollWindow, wxID_ANY, 0, minValue, maxValue, wxDefaultPosition, wxSize(-1, scrollWindow->FromDIP(24)), wxSL_AUTOTICKS | wxSL_HORIZONTAL);
 	sliderHi->SetTickFreq(5);
+	sliderHi->SetMinSize(wxSize(-1, scrollWindow->FromDIP(24)));
+#else
+	sliderHi = new wxSlider(scrollWindow, wxID_ANY, 0, minValue, maxValue, wxDefaultPosition, wxSize(scrollWindow->FromDIP(100), scrollWindow->FromDIP(24)), wxSL_HORIZONTAL);
+	sliderHi->SetMinSize(wxSize(scrollWindow->FromDIP(100), scrollWindow->FromDIP(24)));
+	gtk_widget_set_size_request(static_cast<GtkWidget*>(sliderHi->GetHandle()), 100, 24);
+	ConnectSliderDraw(sliderHi);
+#endif
 	sliderHi->SetName(nameStr + "|HI");
 	sliderHi->Show(!isZap);
 
@@ -4903,7 +5881,9 @@ bool SliderDisplay::Create(wxScrolledWindow* scrollWindow,
 	if (!isZap)
 		sliderLayout->Add(sliderReadoutHi, 0, wxRIGHT | wxALIGN_CENTER, 10);
 
+#ifdef _WINDOWS
 	Show(false);
+#endif
 	isCreated = true;
 	return true;
 }

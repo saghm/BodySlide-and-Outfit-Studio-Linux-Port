@@ -25,6 +25,13 @@ std::wstring MultiByteToWideUTF8(const std::string& str);
 void OpenFileStream(std::fstream& file, const std::string& fileName, std::ios_base::openmode mode);
 bool FileExists(const std::string& fileName);
 
+#ifndef _WINDOWS
+// Resolve a path case-insensitively by walking each component on disk.
+// Returns the input path unchanged if all components already match or if
+// no match can be found for a component.
+std::string ResolveCaseInsensitivePath(const std::string& path);
+#endif
+
 // Provide std::wstring function for Windows
 #ifdef _WINDOWS
 void OpenFileStream(std::fstream& file, const std::wstring& fileName, unsigned int mode);

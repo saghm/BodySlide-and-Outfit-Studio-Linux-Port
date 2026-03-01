@@ -44,7 +44,9 @@ class SliderSetGroupCollection {
 	std::map<std::string, SliderSetGroup> groups;
 
 public:
-	// Loads all groups in the specified folder.
+	void Clear() { groups.clear(); }
+
+	// Loads groups from the specified folder, merging with any already loaded.
 	int LoadGroups(const std::string& basePath);
 
 	int GetAllGroups(std::set<std::string>& outGroups);

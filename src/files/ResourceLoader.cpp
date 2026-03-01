@@ -5,6 +5,7 @@ See the included LICENSE file
 
 #include "../render/GLMaterial.h"
 #include "../utils/ConfigurationManager.h"
+#include "../utils/MO2ProfileParser.h"
 
 #include "../FSEngine/FSEngine.h"
 #include "../FSEngine/FSManager.h"
@@ -13,6 +14,13 @@ See the included LICENSE file
 #include <wx/log.h>
 
 extern ConfigurationManager Config;
+
+#ifndef _WINDOWS
+// Global VFS pointer set by BodySlideApp/OutfitStudio when MO2 profile is active
+namespace MO2 {
+extern VirtualFS* g_ActiveVFS;
+}
+#endif
 
 ResourceLoader::ResourceLoader() {}
 
@@ -51,6 +59,28 @@ GLuint ResourceLoader::LoadTexture(const std::string& inFileName, bool isCubeMap
 	// Texture and image fallback (SOIL)
 	if (!textureID)
 		textureID = SOIL_load_OGL_texture(inFileName.c_str(), SOIL_LOAD_AUTO, textureID, SOIL_FLAG_TEXTURE_REPEATS | SOIL_FLAG_MIPMAPS | SOIL_FLAG_GL_MIPMAPS);
+
+	// Try MO2 VFS loose file resolution before archive scan
+#ifndef _WINDOWS
+	if (!textureID && MO2::g_ActiveVFS) {
+		// Strip GameDataPath prefix to get relative path
+		std::string relPath = inFileName;
+		std::string gdp = Config["GameDataPath"];
+		if (!gdp.empty() && relPath.find(gdp) == 0)
+			relPath = relPath.substr(gdp.size());
+
+		auto physPath = MO2::g_ActiveVFS->GetPhysicalPath(relPath);
+		if (!physPath.empty()) {
+			std::string resolved = physPath.string();
+			if (fileExtStr == "dds" || fileExtStr == "ktx")
+				textureID = GLI_load_texture(resolved, textureID);
+			if (!textureID && isCubeMap)
+				textureID = SOIL_load_OGL_single_cubemap(resolved.c_str(), SOIL_DDS_CUBEMAP_FACE_ORDER, SOIL_LOAD_AUTO, textureID, SOIL_FLAG_GL_MIPMAPS);
+			if (!textureID)
+				textureID = SOIL_load_OGL_texture(resolved.c_str(), SOIL_LOAD_AUTO, textureID, SOIL_FLAG_TEXTURE_REPEATS | SOIL_FLAG_MIPMAPS | SOIL_FLAG_GL_MIPMAPS);
+		}
+	}
+#endif
 
 	if (!textureID && Config.MatchValue("BSATextureScan", "true")) {
 		if (Config["GameDataPath"].empty()) {

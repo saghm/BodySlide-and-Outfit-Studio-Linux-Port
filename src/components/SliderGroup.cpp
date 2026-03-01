@@ -7,8 +7,6 @@ See the included LICENSE file
 #include "../utils/PlatformUtil.h"
 
 int SliderSetGroupCollection::LoadGroups(const std::string& basePath) {
-	groups.clear();
-
 	wxArrayString files;
 	wxDir::GetAllFiles(basePath, &files, "*.xml");
 

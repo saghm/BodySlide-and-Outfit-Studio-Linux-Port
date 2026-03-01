@@ -28,7 +28,8 @@ wxBEGIN_EVENT_TABLE(GroupManager, wxDialog)
 	EVT_CLOSE(GroupManager::OnClose)
 wxEND_EVENT_TABLE()
 
-GroupManager::GroupManager(wxWindow* parent, std::vector<std::string> outfits)
+GroupManager::GroupManager(wxWindow* parent, std::vector<std::string> outfits,
+						   const std::map<std::string, std::vector<std::string>>& preloadedGroups)
 	: allOutfits(std::move(outfits)) {
 	wxXmlResource* xrc = wxXmlResource::Get();
 	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/GroupManager.xrc");
@@ -57,7 +58,13 @@ GroupManager::GroupManager(wxWindow* parent, std::vector<std::string> outfits)
 
 	xrc->AttachUnknownControl("outfitFilter", search, this);
 
-	RefreshUI();
+	// Pre-populate with all discovered groups if provided
+	if (!preloadedGroups.empty()) {
+		groupMembers = preloadedGroups;
+		btRemoveGroup->Enable();
+	}
+
+	RefreshUI(true);
 }
 
 GroupManager::~GroupManager() {

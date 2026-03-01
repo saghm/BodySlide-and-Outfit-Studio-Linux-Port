@@ -31,6 +31,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "../FSEngine/FSEngine.h"
 #include "../FSEngine/FSManager.h"
+#include "../utils/MO2ProfileParser.h"
+#include "../utils/MO2AutoDetect.h"
 
 #include <wx/clrpicker.h>
 #include <wx/cmdline.h>
@@ -837,12 +839,23 @@ public:
 	void InitArchives();
 	void GetArchiveFiles(std::vector<std::string>& outList);
 
+#ifndef _WINDOWS
+	bool InitMO2Profile();
+	bool HasVFS() const { return mo2Vfs != nullptr; }
+	std::vector<std::string> GetVFSArchiveList() const;
+#endif
+
 	TargetGame targetGame = TargetGame::FO3;
 
 private:
 	OutfitStudioFrame* frame = nullptr;
 
 	Log logger;
+
+#ifndef _WINDOWS
+	std::unique_ptr<MO2::VirtualFS> mo2Vfs;
+	std::unique_ptr<MO2::Profile> mo2Profile;
+#endif
 	wxLocale* locale = nullptr;
 	int language = 0;
 

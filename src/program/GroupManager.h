@@ -13,7 +13,8 @@ See the included LICENSE file
 
 class GroupManager : public wxDialog {
 public:
-	GroupManager(wxWindow*, std::vector<std::string>);
+	GroupManager(wxWindow*, std::vector<std::string>,
+				 const std::map<std::string, std::vector<std::string>>& preloadedGroups = {});
 	~GroupManager();
 
 private:

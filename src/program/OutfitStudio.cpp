@@ -354,6 +354,11 @@ bool OutfitStudio::OnInit() {
 
 #ifdef _DEBUG
 	std::string dataDir{wxGetCwd().ToUTF8()};
+#elif !defined(_WINDOWS)
+	// On Linux/macOS, use the executable's directory rather than
+	// wxStandardPaths::GetDataDir() which points to a system install path.
+	wxFileName execPath(wxStandardPaths::Get().GetExecutablePath());
+	std::string dataDir{execPath.GetPath().ToUTF8()};
 #else
 	std::string dataDir{wxStandardPaths::Get().GetDataDir().ToUTF8()};
 #endif
@@ -680,6 +685,38 @@ bool OutfitStudio::SetDefaultConfig() {
 	else
 		wxLogMessage("Game data path in config: %s", Config["GameDataPath"]);
 
+#ifndef _WINDOWS
+	// On Linux, try to auto-detect MO2/Fluorine instances
+	if (Config["MO2ProfilePath"].empty()) {
+		auto instances = MO2::AutoDetect::FindInstances();
+		for (auto& inst : instances) {
+			int gameIdx = MO2::AutoDetect::MapGameName(inst.gameName);
+			if (gameIdx == static_cast<int>(targetGame)) {
+				wxLogMessage("MO2: Auto-detected %s instance at %s", inst.gameName, inst.instanceDir.string());
+
+				std::string profileDir;
+				if (!inst.activeProfile.empty() && !inst.profiles.empty())
+					profileDir = (inst.instanceDir / "profiles" / inst.activeProfile).string();
+				else if (!inst.profiles.empty())
+					profileDir = (inst.instanceDir / "profiles" / inst.profiles.front()).string();
+
+				if (!profileDir.empty()) {
+					Config.SetDefaultValue("MO2ProfilePath", profileDir);
+					Config.SetDefaultValue("MO2ModsDir", inst.modsDir.string());
+					Config.SetDefaultValue("MO2GameDataDir", inst.gameDataDir.string());
+
+					if (Config["GameDataPath"].empty())
+						Config.SetDefaultValue("GameDataPath", inst.gameDataDir.string());
+				}
+				break;
+			}
+		}
+	}
+
+	if (!Config["MO2ProfilePath"].empty())
+		InitMO2Profile();
+#endif
+
 	if (!Config["OutputDataPath"].empty()) {
 		wxLogMessage("Output data path in config: %s", Config["OutputDataPath"]);
 	}
@@ -938,6 +975,44 @@ void OutfitStudio::InitLanguage() {
 	wxLogMessage("Using language '%s'.", wxLocale::GetLanguageName(lang));
 }
 
+#ifndef _WINDOWS
+bool OutfitStudio::InitMO2Profile() {
+	std::string profilePath = Config["MO2ProfilePath"];
+	std::string modsDir = Config["MO2ModsDir"];
+	std::string gameDataDir = Config["MO2GameDataDir"];
+
+	if (profilePath.empty() || modsDir.empty())
+		return false;
+
+	if (gameDataDir.empty())
+		gameDataDir = Config["GameDataPath"];
+
+	if (gameDataDir.empty()) {
+		wxLogWarning("MO2: No game data directory configured");
+		return false;
+	}
+
+	mo2Profile = std::make_unique<MO2::Profile>();
+	if (!mo2Profile->Load(profilePath, modsDir, gameDataDir)) {
+		wxLogError("MO2: Failed to load profile from %s", profilePath);
+		mo2Profile.reset();
+		return false;
+	}
+
+	mo2Vfs = std::make_unique<MO2::VirtualFS>();
+	if (!mo2Vfs->Build(*mo2Profile)) {
+		wxLogError("MO2: Failed to build VFS");
+		mo2Vfs.reset();
+		mo2Profile.reset();
+		return false;
+	}
+
+	MO2::g_ActiveVFS = mo2Vfs.get();
+	wxLogMessage("MO2: VFS ready with %zu files", mo2Vfs->FileCount());
+	return true;
+}
+#endif
+
 void OutfitStudio::InitArchives() {
 	// Auto-detect archives
 	FSManager::del();
@@ -954,12 +1029,25 @@ void OutfitStudio::GetArchiveFiles(std::vector<std::string>& outList) {
 	wxString activatedFiles = Config[cp];
 
 	wxStringTokenizer tokenizer(activatedFiles, ";");
-	std::map<wxString, bool> fsearch;
+	std::map<wxString, bool> deactivated;
 	while (tokenizer.HasMoreTokens()) {
 		wxString val = tokenizer.GetNextToken().Trim(false);
 		val = val.Trim().MakeLower();
-		fsearch[val] = true;
+		deactivated[val] = true;
 	}
+
+#ifndef _WINDOWS
+	if (mo2Vfs) {
+		auto allArchives = mo2Vfs->GetAllArchives();
+		for (auto& archivePath : allArchives) {
+			wxString fileName = wxString::FromUTF8(archivePath).AfterLast('/').AfterLast('\\');
+			if (deactivated.find(fileName.Lower()) == deactivated.end())
+				outList.push_back(archivePath);
+		}
+		wxLogMessage("MO2: Loaded %zu of %zu archives via VFS", outList.size(), allArchives.size());
+		return;
+	}
+#endif
 
 	wxString dataDir = Config["GameDataPath"];
 	wxArrayString files;
@@ -967,10 +1055,18 @@ void OutfitStudio::GetArchiveFiles(std::vector<std::string>& outList) {
 	wxDir::GetAllFiles(dataDir, &files, "*.bsa", wxDIR_FILES);
 	for (auto& f : files) {
 		f = f.AfterLast('/').AfterLast('\\');
-		if (fsearch.find(f.Lower()) == fsearch.end())
+		if (deactivated.find(f.Lower()) == deactivated.end())
 			outList.push_back((dataDir + f).ToUTF8().data());
 	}
 }
+
+#ifndef _WINDOWS
+std::vector<std::string> OutfitStudio::GetVFSArchiveList() const {
+	if (mo2Vfs)
+		return mo2Vfs->GetAllArchives();
+	return {};
+}
+#endif
 
 
 void ToolBarButtonHider::Init(wxToolBar* tbi) {
@@ -1931,8 +2027,19 @@ void OutfitStudioFrame::SettingsFillDataFiles(wxCheckListBox* dataFileList, wxSt
 	}
 
 	wxArrayString files;
-	wxDir::GetAllFiles(dataDir, &files, "*.ba2", wxDIR_FILES);
-	wxDir::GetAllFiles(dataDir, &files, "*.bsa", wxDIR_FILES);
+#ifndef _WINDOWS
+	if (wxGetApp().HasVFS()) {
+		auto vfsArchives = wxGetApp().GetVFSArchiveList();
+		for (auto& archivePath : vfsArchives)
+			files.Add(wxString::FromUTF8(archivePath));
+	}
+	else
+#endif
+	{
+		wxDir::GetAllFiles(dataDir, &files, "*.ba2", wxDIR_FILES);
+		wxDir::GetAllFiles(dataDir, &files, "*.bsa", wxDIR_FILES);
+	}
+
 	for (auto& file : files) {
 		file = file.AfterLast('/').AfterLast('\\');
 		dataFileList->Insert(file, dataFileList->GetCount());

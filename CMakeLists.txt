@@ -7,6 +7,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED True)
 find_package(wxWidgets REQUIRED gl core base net xrc adv qa html propgrid)
 find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
+
+if(NOT WIN32)
+	find_package(PkgConfig REQUIRED)
+	pkg_check_modules(GLIB2 REQUIRED glib-2.0)
+	pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
+endif()
 set(fbxsdk_dir ../fbxsdk)
 find_library(fbxsdk fbxsdk PATHS ${fbxsdk_dir}/lib/gcc/x64/release)
 
@@ -68,6 +74,8 @@ set(commonsources
 	src/utils/Log.cpp
 	src/utils/PlatformUtil.cpp
 	src/utils/StringStuff.cpp
+	src/utils/MO2ProfileParser.cpp
+	src/utils/MO2AutoDetect.cpp
 	)
 set(OSsources
 	${commonsources}
@@ -108,9 +116,12 @@ include(${wxWidgets_USE_FILE})
 target_include_directories(OutfitStudio SYSTEM PRIVATE
 	${fbxsdk_dir}/include
 	/usr/include/wine/windows
+	${GLIB2_INCLUDE_DIRS}
 	)
 target_include_directories(BodySlide SYSTEM PRIVATE
 	/usr/include/wine/windows
+	${GLIB2_INCLUDE_DIRS}
+	${GTK3_INCLUDE_DIRS}
 	)
 target_include_directories(OutfitStudio PUBLIC
 	lib/gli
@@ -136,4 +147,6 @@ target_link_libraries(BodySlide
 	${wxWidgets_LIBRARIES}
 	${OPENGL_LIBRARIES}
 	${GLEW_LIBRARIES}
+	${GLIB2_LIBRARIES}
+	${GTK3_LIBRARIES}
 	xml2)
