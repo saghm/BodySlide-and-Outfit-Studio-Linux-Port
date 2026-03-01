@@ -89,7 +89,16 @@ public:
 	std::string GetName() { return name; }
 
 	std::string GetInputFileName();
-	std::string GetOutputPath() { return outputpath; }
+	std::string GetOutputPath() {
+#ifndef _WINDOWS
+		std::string result = outputpath;
+		std::transform(result.begin(), result.end(), result.begin(),
+					   [](unsigned char c) { return std::tolower(c); });
+		return result;
+#else
+		return outputpath;
+#endif
+	}
 	std::string GetOutputFile() { return outputfile; }
 	std::string GetOutputFilePath();
 	std::string GetDefaultDataFolder() { return datafolder; }

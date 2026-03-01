@@ -23,7 +23,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <atomic>
 #include <future>
+#include <mutex>
 #include <regex>
+#include <thread>
 
 #include <wx/wrapsizer.h>
 #include <wx/treelist.h>
@@ -961,7 +963,7 @@ int BodySlideApp::CreateSetSliders(const std::string& outfit) {
 						namespace fs = std::filesystem;
 						fs::path candidate = enabledMods[i]->path / bsSubdir / "ShapeData";
 						if (!dataFolder.empty()) {
-							fs::path fullCheck = candidate / dataFolder;
+							std::string fullCheck = PlatformUtil::ResolveCaseInsensitivePath((candidate / dataFolder).string());
 							if (fs::exists(fullCheck) && fs::is_directory(fullCheck)) {
 								baseDataPath = candidate.string();
 								break;
@@ -3695,18 +3697,30 @@ int BodySlideApp::BuildListBodies(
 	concurrency::concurrent_unordered_map<std::string, std::string> failedOutfitsCon;
 #else
 	std::unordered_map<std::string, std::string> failedOutfitsCon;
+	std::mutex failedOutfitsMutex;
+	std::mutex refNormalsMutex;
 #endif
 
 	auto buildOutfit = [&](const std::string& outfit) {
-		wxString progMsg = wxString::Format(_("Processing '%s' (%d of %d)..."), wxString::FromUTF8(outfit), ++count, (int)outfitList.size());
-		progWnd.Update((int)(count * progstep) - 1, progMsg);
+		int current = ++count;
+		wxString progMsg = wxString::Format(_("Processing '%s' (%d of %d)..."), wxString::FromUTF8(outfit), current, (int)outfitList.size());
+#ifdef _PPL_H
+		progWnd.Update((int)(current * progstep) - 1, progMsg);
 		progWnd.Fit();
+#endif
 
 		wxLogMessage(progMsg);
 
+		auto recordFailure = [&](const std::string& name, const std::string& msg) {
+#ifndef _PPL_H
+			std::lock_guard<std::mutex> lock(failedOutfitsMutex);
+#endif
+			failedOutfitsCon[name] = msg;
+		};
+
 		/* Load set */
 		if (outfitNameSource.find(outfit) == outfitNameSource.end()) {
-			failedOutfitsCon[outfit] = _("No recorded outfit name source");
+			recordFailure(outfit, _("No recorded outfit name source").ToStdString());
 			return;
 		}
 
@@ -3717,12 +3731,12 @@ int BodySlideApp::BuildListBodies(
 		sliderDoc.Open(outfitNameSource[outfit]);
 		if (!sliderDoc.fail()) {
 			if (sliderDoc.GetSet(outfit, currentSet)) {
-				failedOutfitsCon[outfit] = _("Unable to get slider set from file: ") + outfitNameSource[outfit];
+				recordFailure(outfit, (_("Unable to get slider set from file: ") + outfitNameSource[outfit]).ToStdString());
 				return;
 			}
 		}
 		else {
-			failedOutfitsCon[outfit] = _("Unable to open slider set file: ") + outfitNameSource[outfit];
+			recordFailure(outfit, (_("Unable to open slider set file: ") + outfitNameSource[outfit]).ToStdString());
 			return;
 		}
 
@@ -3747,7 +3761,8 @@ int BodySlideApp::BuildListBodies(
 						namespace fs = std::filesystem;
 						fs::path candidate = enabledMods[i]->path / bsSubdir / "ShapeData";
 						if (!dataFolder.empty()) {
-							if (fs::exists(candidate / dataFolder) && fs::is_directory(candidate / dataFolder)) {
+							std::string resolved = PlatformUtil::ResolveCaseInsensitivePath((candidate / dataFolder).string());
+						if (fs::exists(resolved) && fs::is_directory(resolved)) {
 								baseDataPath = candidate.string();
 								break;
 							}
@@ -3794,7 +3809,7 @@ int BodySlideApp::BuildListBodies(
 		NifFile nifBig;
 		NifFile nifSmall;
 		if (nifBig.Load(file)) {
-			failedOutfitsCon[outfit] = _("Unable to load input nif: ") + currentSet.GetInputFileName();
+			recordFailure(outfit, (_("Unable to load input nif: ") + currentSet.GetInputFileName()).ToStdString());
 			return;
 		}
 
@@ -3954,8 +3969,12 @@ int BodySlideApp::BuildListBodies(
 			if (!it->second.lockNormals) {
 				nifBig.CalcNormalsForShape(shape, forceNormals, it->second.smoothSeamNormals);
 
-				if (forceNormals)
+				if (forceNormals) {
+#ifndef _PPL_H
+					std::lock_guard<std::mutex> lock(refNormalsMutex);
+#endif
 					ApplyReferenceNormals(nifBig);
+				}
 			}
 
 			nifBig.CalcTangentsForShape(shape);
@@ -3976,8 +3995,12 @@ int BodySlideApp::BuildListBodies(
 				if (!it->second.lockNormals) {
 					nifSmall.CalcNormalsForShape(shapeSmall, forceNormals, it->second.smoothSeamNormals);
 
-					if (forceNormals)
+					if (forceNormals) {
+#ifndef _PPL_H
+						std::lock_guard<std::mutex> lock(refNormalsMutex);
+#endif
 						ApplyReferenceNormals(nifSmall);
+					}
 				}
 
 				nifSmall.CalcTangentsForShape(shapeSmall);
@@ -3997,13 +4020,24 @@ int BodySlideApp::BuildListBodies(
 		currentDiffs.Clear();
 
 		/* Create directory for the outfit */
-		wxString dir = wxString::FromUTF8(datapath + currentSet.GetOutputPath());
-		bool success = wxFileName::Mkdir(dir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL);
-
-		if (!success) {
-			failedOutfitsCon[outfit] = _("Unable to create destination directory: ") + dir.ToUTF8().data();
+		std::string dirStr = datapath + currentSet.GetOutputPath();
+#ifndef _WINDOWS
+		// Use std::filesystem for thread-safe directory creation
+		{
+			std::error_code ec;
+			std::filesystem::create_directories(dirStr, ec);
+			if (ec) {
+				recordFailure(outfit, (_("Unable to create destination directory: ") + dirStr).ToStdString());
+				return;
+			}
+		}
+#else
+		wxString dir = wxString::FromUTF8(dirStr);
+		if (!wxFileName::Mkdir(dir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL)) {
+			recordFailure(outfit, (_("Unable to create destination directory: ") + dir).ToStdString());
 			return;
 		}
+#endif
 
 		std::string outFileNameSmall = datapath + currentSet.GetOutputFilePath();
 		std::string outFileNameBig = outFileNameSmall;
@@ -4078,7 +4112,7 @@ int BodySlideApp::BuildListBodies(
 			PlatformUtil::OpenFileStream(fileBig, outFileNameBig, std::ios::out | std::ios::binary);
 
 			if (nifBig.Save(fileBig, nifOptions)) {
-				failedOutfitsCon[outfit] = _("Unable to save nif file: ") + outFileNameBig;
+				recordFailure(outfit, (_("Unable to save nif file: ") + outFileNameBig).ToStdString());
 				return;
 			}
 
@@ -4086,7 +4120,7 @@ int BodySlideApp::BuildListBodies(
 			PlatformUtil::OpenFileStream(fileSmall, outFileNameSmall, std::ios::out | std::ios::binary);
 
 			if (nifSmall.Save(fileSmall, nifOptions)) {
-				failedOutfitsCon[outfit] = _("Unable to save nif file: ") + outFileNameSmall;
+				recordFailure(outfit, (_("Unable to save nif file: ") + outFileNameSmall).ToStdString());
 				return;
 			}
 		}
@@ -4097,7 +4131,7 @@ int BodySlideApp::BuildListBodies(
 			PlatformUtil::OpenFileStream(fileBig, outFileNameBig, std::ios::out | std::ios::binary);
 
 			if (nifBig.Save(fileBig, nifOptions)) {
-				failedOutfitsCon[outfit] = _("Unable to save nif file: ") + outFileNameBig;
+				recordFailure(outfit, (_("Unable to save nif file: ") + outFileNameBig).ToStdString());
 				return;
 			}
 		}
@@ -4114,8 +4148,38 @@ int BodySlideApp::BuildListBodies(
 		wxMilliSleep(100);
 	}
 #else
-	for (auto& outfit : outfitList) {
-		buildOutfit(outfit);
+	// Parallel build using std::thread with work-stealing
+	{
+		unsigned int numThreads = std::min(static_cast<unsigned int>(outfitList.size()),
+										   std::max(1u, std::thread::hardware_concurrency()));
+		std::atomic<size_t> nextIdx{0};
+		std::vector<std::thread> threads;
+
+		for (unsigned int t = 0; t < numThreads; t++) {
+			threads.emplace_back([&] {
+				while (true) {
+					size_t idx = nextIdx.fetch_add(1);
+					if (idx >= outfitList.size())
+						break;
+					buildOutfit(outfitList[idx]);
+				}
+			});
+		}
+
+		// Update progress dialog from main thread while workers run
+		while (true) {
+			int current = count.load();
+			if (current >= static_cast<int>(outfitList.size()))
+				break;
+
+			wxString progMsg = wxString::Format(_("Processing outfits (%d of %d)..."), current, (int)outfitList.size());
+			progWnd.Update(std::min(999, (int)(current * progstep)), progMsg);
+			wxYield();
+			wxMilliSleep(100);
+		}
+
+		for (auto& t : threads)
+			t.join();
 	}
 #endif
 

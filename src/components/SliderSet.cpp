@@ -469,7 +469,14 @@ std::string SliderSet::GetInputFileName() {
 }
 
 std::string SliderSet::GetOutputFilePath() {
-	return outputpath + PathSepStr + outputfile;
+	std::string result = outputpath + PathSepStr + outputfile;
+#ifndef _WINDOWS
+	// Lowercase output paths on Linux for case-insensitive merging
+	// (Windows filesystems are case-insensitive, Linux is not)
+	std::transform(result.begin(), result.end(), result.begin(),
+				   [](unsigned char c) { return std::tolower(c); });
+#endif
+	return result;
 }
 
 bool SliderSet::GenWeights() {
