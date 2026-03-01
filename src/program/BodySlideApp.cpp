@@ -719,6 +719,11 @@ void BodySlideApp::LoadData() {
 	InitArchives();
 
 	std::string activeOutfit = BodySlideConfig["SelectedOutfit"];
+
+	// Clear selected outfit if it no longer exists (e.g. after profile/game switch)
+	if (!activeOutfit.empty() && outfitNameSource.find(activeOutfit) == outfitNameSource.end())
+		activeOutfit.clear();
+
 	if (activeOutfit.empty() && !outfitNameOrder.empty()) {
 		activeOutfit = outfitNameOrder.front();
 		BodySlideConfig.SetValue("SelectedOutfit", activeOutfit);
@@ -2563,6 +2568,7 @@ void BodySlideApp::InitLanguage() {
 
 void BodySlideApp::LoadAllCategories() {
 	wxLogMessage("Loading all slider categories...");
+	cCollection.Clear();
 
 	std::string baseCatPath;
 #ifndef _WINDOWS
@@ -5923,7 +5929,15 @@ void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 			app->LoadAllCategories();
 			app->LoadAllGroups();
 			app->LoadSliderSets();
-			app->PopulateOutfitList(BodySlideConfig["SelectedOutfit"]);
+
+			// Clear selected outfit if it no longer exists in the new profile
+			std::string selectedOutfit = BodySlideConfig["SelectedOutfit"];
+			if (!selectedOutfit.empty() && !app->OutfitExists(selectedOutfit)) {
+				selectedOutfit.clear();
+				BodySlideConfig.SetValue("SelectedOutfit", "");
+			}
+
+			app->PopulateOutfitList(selectedOutfit);
 
 			auto cbForceBodyNormals = XRCCTRL(*this, "cbForceBodyNormals", wxCheckBox);
 			if (cbForceBodyNormals) {
