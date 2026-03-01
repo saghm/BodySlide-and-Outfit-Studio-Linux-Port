@@ -35,24 +35,24 @@ jobs:
 
       - name: Prepare AppDir (BodySlide)
         run: |
-          mkdir -p BodySlide.AppDir/usr/bin
-          mkdir -p BodySlide.AppDir/usr/share/bodyslide/res
-          mkdir -p BodySlide.AppDir/usr/share/bodyslide/lang
+          mkdir -p BodySlide.AppDir/usr/bin/res
+          mkdir -p BodySlide.AppDir/usr/bin/lang
           mkdir -p BodySlide.AppDir/usr/share/icons/hicolor/256x256/apps
           mkdir -p BodySlide.AppDir/usr/share/applications
 
+          # Binary and resources side-by-side (app uses executable dir as AppDir)
           cp build/BodySlide BodySlide.AppDir/usr/bin/
-          cp -r res/images res/shaders res/xrc BodySlide.AppDir/usr/share/bodyslide/res/
-          cp res/*.nif BodySlide.AppDir/usr/share/bodyslide/res/
-          cp res/*.txt BodySlide.AppDir/usr/share/bodyslide/res/
-          cp -r lang/* BodySlide.AppDir/usr/share/bodyslide/lang/
+          cp -r res/images res/shaders res/xrc BodySlide.AppDir/usr/bin/res/
+          cp res/*.nif BodySlide.AppDir/usr/bin/res/
+          cp res/*.txt BodySlide.AppDir/usr/bin/res/
+          cp -r lang/* BodySlide.AppDir/usr/bin/lang/
 
           # Icon
           cp res/images/BodySlide.png BodySlide.AppDir/usr/share/icons/hicolor/256x256/apps/bodyslide.png
           cp res/images/BodySlide.png BodySlide.AppDir/bodyslide.png
 
           # Desktop file
-          cat > BodySlide.AppDir/usr/share/applications/bodyslide.desktop << 'DESKTOP'
+          cat > BodySlide.AppDir/bodyslide.desktop << 'DESKTOP'
           [Desktop Entry]
           Name=BodySlide
           Exec=BodySlide
@@ -60,7 +60,8 @@ jobs:
           Type=Application
           Categories=Utility;
           DESKTOP
-          cp BodySlide.AppDir/usr/share/applications/bodyslide.desktop BodySlide.AppDir/bodyslide.desktop
+          mkdir -p BodySlide.AppDir/usr/share/applications
+          cp BodySlide.AppDir/bodyslide.desktop BodySlide.AppDir/usr/share/applications/
 
           # AppRun script
           cat > BodySlide.AppDir/AppRun << 'APPRUN'
@@ -69,31 +70,30 @@ jobs:
           HERE="${SELF%/*}"
           export PATH="${HERE}/usr/bin:${PATH}"
           export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH}"
-          cd "${HERE}/usr/share/bodyslide"
           exec "${HERE}/usr/bin/BodySlide" "$@"
           APPRUN
           chmod +x BodySlide.AppDir/AppRun
 
       - name: Prepare AppDir (OutfitStudio)
         run: |
-          mkdir -p OutfitStudio.AppDir/usr/bin
-          mkdir -p OutfitStudio.AppDir/usr/share/outfitstudio/res
-          mkdir -p OutfitStudio.AppDir/usr/share/outfitstudio/lang
+          mkdir -p OutfitStudio.AppDir/usr/bin/res
+          mkdir -p OutfitStudio.AppDir/usr/bin/lang
           mkdir -p OutfitStudio.AppDir/usr/share/icons/hicolor/256x256/apps
           mkdir -p OutfitStudio.AppDir/usr/share/applications
 
+          # Binary and resources side-by-side (app uses executable dir as AppDir)
           cp build/OutfitStudio OutfitStudio.AppDir/usr/bin/
-          cp -r res/images res/shaders res/xrc OutfitStudio.AppDir/usr/share/outfitstudio/res/
-          cp res/*.nif OutfitStudio.AppDir/usr/share/outfitstudio/res/
-          cp res/*.txt OutfitStudio.AppDir/usr/share/outfitstudio/res/
-          cp -r lang/* OutfitStudio.AppDir/usr/share/outfitstudio/lang/
+          cp -r res/images res/shaders res/xrc OutfitStudio.AppDir/usr/bin/res/
+          cp res/*.nif OutfitStudio.AppDir/usr/bin/res/
+          cp res/*.txt OutfitStudio.AppDir/usr/bin/res/
+          cp -r lang/* OutfitStudio.AppDir/usr/bin/lang/
 
           # Icon
           cp res/images/OutfitStudio.png OutfitStudio.AppDir/usr/share/icons/hicolor/256x256/apps/outfitstudio.png
           cp res/images/OutfitStudio.png OutfitStudio.AppDir/outfitstudio.png
 
           # Desktop file
-          cat > OutfitStudio.AppDir/usr/share/applications/outfitstudio.desktop << 'DESKTOP'
+          cat > OutfitStudio.AppDir/outfitstudio.desktop << 'DESKTOP'
           [Desktop Entry]
           Name=Outfit Studio
           Exec=OutfitStudio
@@ -101,7 +101,8 @@ jobs:
           Type=Application
           Categories=Utility;
           DESKTOP
-          cp OutfitStudio.AppDir/usr/share/applications/outfitstudio.desktop OutfitStudio.AppDir/outfitstudio.desktop
+          mkdir -p OutfitStudio.AppDir/usr/share/applications
+          cp OutfitStudio.AppDir/outfitstudio.desktop OutfitStudio.AppDir/usr/share/applications/
 
           # AppRun script
           cat > OutfitStudio.AppDir/AppRun << 'APPRUN'
@@ -110,7 +111,6 @@ jobs:
           HERE="${SELF%/*}"
           export PATH="${HERE}/usr/bin:${PATH}"
           export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH}"
-          cd "${HERE}/usr/share/outfitstudio"
           exec "${HERE}/usr/bin/OutfitStudio" "$@"
           APPRUN
           chmod +x OutfitStudio.AppDir/AppRun
