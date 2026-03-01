@@ -16,6 +16,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "BodySlideApp.h"
+#include "../files/ResourceLoader.h"
 #include "../files/wxDDSImage.h"
 #include "../utils/PlatformUtil.h"
 #include "../utils/StringStuff.h"
@@ -30,6 +31,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef _WINDOWS
 #include <wx/choicdlg.h>
 #include <filesystem>
+#include <sys/stat.h>
 #include <glib.h>
 #include <gtk/gtk.h>
 #endif
@@ -200,13 +202,22 @@ static gboolean OnComboButtonPress(GtkWidget*, GdkEventButton*, gpointer userDat
 	wxWindow* parent = data->parent;
 
 	wxTheApp->CallAfter([choice, parent]() {
-		// Collect items from the wxChoice up front (avoids repeated GTK queries)
+		// Get items: use the frame's stored list for outfit choice (which may
+		// not be fully populated in the GtkComboBox to avoid GTK slowness),
+		// or read directly from the wxChoice for other combos.
 		wxArrayString allItems;
-		unsigned count = choice->GetCount();
-		allItems.Alloc(count);
-		for (unsigned i = 0; i < count; i++)
-			allItems.Add(choice->GetString(i));
 		int curSel = choice->GetSelection();
+		auto* frame = dynamic_cast<BodySlideFrame*>(parent);
+		if (frame && choice == frame->outfitChoice && !frame->outfitSearchItems.empty()) {
+			allItems = frame->outfitSearchItems;
+			curSel = frame->outfitSearchSelection;
+		}
+		else {
+			unsigned count = choice->GetCount();
+			allItems.Alloc(count);
+			for (unsigned i = 0; i < count; i++)
+				allItems.Add(choice->GetString(i));
+		}
 
 		auto* dlg = new wxSearchableChoiceDialog(parent, choice->GetName(), allItems, curSel);
 
@@ -450,6 +461,10 @@ bool BodySlideApp::OnInit() {
 				wxICON_WARNING);
 	}
 
+#ifndef _WINDOWS
+	InitCache();
+#endif
+
 	LoadAllCategories();
 	LoadAllGroups();
 	LoadSliderSets();
@@ -570,9 +585,9 @@ void BodySlideApp::OnFatalException() {
 
 #ifndef _WINDOWS
 bool BodySlideApp::InitMO2Profile() {
-	std::string profilePath = Config["MO2ProfilePath"];
-	std::string modsDir = Config["MO2ModsDir"];
-	std::string gameDataDir = Config["MO2GameDataDir"];
+	std::string profilePath = Config["MO2/ProfilePath"];
+	std::string modsDir = Config["MO2/ModsDir"];
+	std::string gameDataDir = Config["MO2/GameDataDir"];
 
 	if (profilePath.empty() || modsDir.empty())
 		return false;
@@ -603,6 +618,40 @@ bool BodySlideApp::InitMO2Profile() {
 
 	MO2::g_ActiveVFS = mo2Vfs.get();
 	return true;
+}
+
+void BodySlideApp::InitCache() {
+	namespace fs = std::filesystem;
+
+	// Build a unique cache path based on the current MO2 profile
+	std::string cacheKey = Config["MO2/ProfilePath"];
+	if (cacheKey.empty())
+		cacheKey = "default";
+
+	size_t hash = std::hash<std::string>{}(cacheKey);
+	std::string cacheDir = Config["AppDir"] + "/cache";
+
+	std::error_code ec;
+	fs::create_directories(cacheDir, ec);
+
+	std::string dbPath = cacheDir + "/" + std::to_string(hash) + ".db";
+
+	dataCache = std::make_unique<SliderSetCache>();
+	if (!dataCache->Open(dbPath)) {
+		wxLogWarning("Failed to open cache DB, loading without cache");
+		dataCache.reset();
+		return;
+	}
+
+	// Check if modlist.txt changed (mods enabled/disabled)
+	std::string profilePath = Config["MO2/ProfilePath"];
+	if (!profilePath.empty()) {
+		std::string modlistPath = profilePath + "/modlist.txt";
+		if (dataCache->ModlistChanged(modlistPath)) {
+			wxLogMessage("Cache: modlist.txt changed, will rescan stale files");
+			dataCache->UpdateModlistHash(modlistPath);
+		}
+	}
 }
 #endif
 
@@ -707,16 +756,11 @@ void BodySlideApp::LoadData() {
 
 		wxLogMessage("Finished setting up '%s'.", activeOutfit);
 	}
-
 	PopulateOutfitList(activeOutfit);
 
 	sliderView->Thaw();
 #ifndef _WINDOWS
 	// Re-show the slider scroll and do a single layout pass.
-	// We avoid sliderView->Layout() on GTK3 because it triggers
-	// expensive full GTK size negotiation for all ~1000 child widgets.
-	// The scroll window's own Layout + the pizza size_allocate fixup
-	// below is sufficient.
 	if (sliderView->sliderScroll) {
 		sliderView->sliderScroll->Show(true);
 		sliderView->sliderScroll->Layout();
@@ -727,12 +771,8 @@ void BodySlideApp::LoadData() {
 #endif
 
 #ifndef _WINDOWS
-	// GTK3: Force the wxPizza container to re-run its size_allocate handler,
-	// which iterates all children and gives them proper GTK allocations.
-	// Without this, children added to the sizer get wx-level positions but
-	// their GTK allocations stay at (-1,-1,1,1).
+	// GTK3: Force the wxPizza container to re-run its size_allocate handler.
 	if (sliderView->sliderScroll) {
-		// Get the pizza widget (parent of any child) and force re-allocation
 		for (auto& sd : sliderView->sliderDisplays) {
 			if (sd.second && sd.second->sliderHi) {
 				GtkWidget* sliderGtk = static_cast<GtkWidget*>(sd.second->sliderHi->GetHandle());
@@ -752,6 +792,10 @@ void BodySlideApp::LoadData() {
 		sliderView->sliderScroll->Update();
 	}
 #endif
+
+	// Prefetch textures for the initial outfit in the background.
+	// Done after all initialization is complete to avoid thread-safety issues.
+	PrefetchOutfitTextures();
 }
 
 void BodySlideApp::CharHook(wxKeyEvent& event) {
@@ -785,6 +829,12 @@ void BodySlideApp::CharHook(wxKeyEvent& event) {
 		}
 
 		if (keyCode == wxKeyCode::WXK_PAGEUP) {
+#ifndef _WINDOWS
+			if (sliderView->outfitSearchSelection > 0 && !sliderView->outfitSearchItems.empty()) {
+				sliderView->outfitSearchSelection--;
+				ActivateOutfit(sliderView->outfitSearchItems[sliderView->outfitSearchSelection].ToUTF8().data());
+			}
+#else
 			if (sliderView->outfitChoice) {
 				int curSel = sliderView->outfitChoice->GetSelection();
 				if (curSel > 0) {
@@ -792,10 +842,18 @@ void BodySlideApp::CharHook(wxKeyEvent& event) {
 					ActivateOutfit(sliderView->outfitChoice->GetStringSelection().ToUTF8().data());
 				}
 			}
+#endif
 			return;
 		}
 
 		if (keyCode == wxKeyCode::WXK_PAGEDOWN) {
+#ifndef _WINDOWS
+			if (!sliderView->outfitSearchItems.empty() &&
+				sliderView->outfitSearchSelection < static_cast<int>(sliderView->outfitSearchItems.size()) - 1) {
+				sliderView->outfitSearchSelection++;
+				ActivateOutfit(sliderView->outfitSearchItems[sliderView->outfitSearchSelection].ToUTF8().data());
+			}
+#else
 			if (sliderView->outfitChoice) {
 				int curSel = sliderView->outfitChoice->GetSelection();
 				int curCount = sliderView->outfitChoice->GetCount();
@@ -804,6 +862,7 @@ void BodySlideApp::CharHook(wxKeyEvent& event) {
 					ActivateOutfit(sliderView->outfitChoice->GetStringSelection().ToUTF8().data());
 				}
 			}
+#endif
 			return;
 		}
 	}
@@ -993,6 +1052,65 @@ int BodySlideApp::LoadSliderSets() {
 			filterHasZaps = menuFilterHasZaps->IsChecked();
 	}
 
+#ifndef _WINDOWS
+	// Cache: bulk-load fresh files from cache (2 queries instead of N×2)
+	if (dataCache && dataCache->IsOpen()) {
+		dataCache->BeginTransaction();
+
+		std::vector<std::string> filePaths;
+		for (auto& f : files)
+			filePaths.push_back(std::string(f.ToUTF8()));
+		dataCache->PurgeStaleFiles(filePaths, "sliderset");
+
+		// Bulk: get all cached file info in one query
+		auto cachedFiles = dataCache->GetCachedFiles("sliderset");
+
+		// stat() all current files and determine freshness in C++
+		std::set<std::string> freshFiles;
+		for (auto& fp : filePaths) {
+			struct stat st;
+			if (stat(fp.c_str(), &st) != 0)
+				continue;
+			auto it = cachedFiles.find(fp);
+			if (it != cachedFiles.end() &&
+				it->second.mtime == static_cast<int64_t>(st.st_mtime) &&
+				it->second.fileSize == static_cast<int64_t>(st.st_size)) {
+				freshFiles.insert(fp);
+			}
+		}
+
+		// Bulk: get all cached outfits in one query, filter to fresh files
+		if (!freshFiles.empty()) {
+			auto allCached = dataCache->GetAllCachedOutfits();
+			for (auto& o : allCached) {
+				if (freshFiles.find(o.sourceFile) == freshFiles.end())
+					continue;
+				if (outfitNameSource.find(o.outfitName) != outfitNameSource.end())
+					continue;
+				outfitNameSource[o.outfitName] = o.sourceFile;
+				outfitNameOrder.push_back(o.outfitName);
+				if (o.hasZap)
+					outfitHasZaps.push_back(o.outfitName);
+				if (!o.outFilePath.empty())
+					outFileCount[o.outFilePath].push_back(o.outfitName);
+			}
+
+		}
+
+		// Filter to only stale files for parsing
+		wxArrayString staleFiles;
+		for (auto& file : files) {
+			std::string fp(file.ToUTF8());
+			if (freshFiles.find(fp) == freshFiles.end())
+				staleFiles.push_back(file);
+		}
+
+		wxLogMessage("Cache: %zu fresh, %zu stale slider set files",
+					 freshFiles.size(), static_cast<size_t>(staleFiles.size()));
+		files = staleFiles;
+	}
+#endif
+
 	// Parse slider set files in parallel
 	struct SliderSetParseResult {
 		std::string fileName;
@@ -1001,12 +1119,19 @@ int BodySlideApp::LoadSliderSets() {
 		std::map<std::string, std::string> outFilePaths; // outfit -> outFilePath
 	};
 
+	// Always check zaps when caching so the cache has complete data
+	bool checkZaps = filterHasZaps;
+#ifndef _WINDOWS
+	if (dataCache && dataCache->IsOpen())
+		checkZaps = true;
+#endif
+
 	std::vector<std::future<SliderSetParseResult>> futures;
 	futures.reserve(files.size());
 
 	for (auto& file : files) {
 		std::string fileName{file.ToUTF8()};
-		futures.push_back(std::async(std::launch::async, [fileName, filterHasZaps]() -> SliderSetParseResult {
+		futures.push_back(std::async(std::launch::async, [fileName, checkZaps]() -> SliderSetParseResult {
 			SliderSetParseResult result;
 			result.fileName = fileName;
 
@@ -1018,7 +1143,7 @@ int BodySlideApp::LoadSliderSets() {
 			sliderDoc.GetSetNamesUnsorted(result.outfitNames, false);
 
 			for (auto& o : result.outfitNames) {
-				if (filterHasZaps) {
+				if (checkZaps) {
 					SliderSet sliderSet;
 					if (sliderDoc.GetSet(o, sliderSet) == 0) {
 						for (size_t s = 0; s < sliderSet.size(); s++) {
@@ -1061,13 +1186,39 @@ int BodySlideApp::LoadSliderSets() {
 			if (outfitNameSource[outfit] == result.fileName)
 				outFileCount[outFilePath].push_back(outfit);
 		}
+
+#ifndef _WINDOWS
+		// Store parsed results to cache
+		if (dataCache && dataCache->IsOpen()) {
+			struct stat st;
+			if (stat(result.fileName.c_str(), &st) == 0) {
+				std::vector<SliderSetCache::CachedOutfit> outfits;
+				int order = 0;
+				for (auto& o : result.outfitNames) {
+					SliderSetCache::CachedOutfit co;
+					co.outfitName = o;
+					co.sourceFile = result.fileName;
+					co.outfitOrder = order++;
+					co.hasZap = std::find(result.zappedOutfits.begin(), result.zappedOutfits.end(), o) != result.zappedOutfits.end();
+					auto it = result.outFilePaths.find(o);
+					co.outFilePath = it != result.outFilePaths.end() ? it->second : "";
+					outfits.push_back(std::move(co));
+				}
+				dataCache->StoreOutfits(result.fileName, static_cast<int64_t>(st.st_mtime), static_cast<int64_t>(st.st_size), outfits);
+			}
+		}
+#endif
 	}
 
+#ifndef _WINDOWS
+	if (dataCache && dataCache->IsOpen())
+		dataCache->CommitTransaction();
+#endif
+
 	ungroupedOutfits.clear();
+	auto groupedOutfits = gCollection.GetAllGroupedOutfits();
 	for (auto& o : outfitNameSource) {
-		std::vector<std::string> groups;
-		gCollection.GetOutfitGroups(o.first, groups);
-		if (groups.empty())
+		if (groupedOutfits.find(o.first) == groupedOutfits.end())
 			ungroupedOutfits.push_back(o.first);
 	}
 
@@ -1099,6 +1250,8 @@ void BodySlideApp::ActivateOutfit(const std::string& outfitName) {
 	int error = CreateSetSliders(outfitName);
 	if (error)
 		wxLogError("Failed to load set '%s' from slider set list (%d).", outfitName, error);
+
+	PrefetchOutfitTextures();
 
 	PopulateOutfitList(outfitName);
 
@@ -1705,17 +1858,72 @@ void BodySlideApp::CopySliderValues(bool toHigh) {
 		UpdatePreview();
 }
 
+void BodySlideApp::PrefetchOutfitTextures() {
+#ifndef _WINDOWS
+	std::string nifPath = activeSet.GetInputFileName();
+	if (nifPath.empty())
+		return;
+
+	std::string baseGamePath = Config["GameDataPath"];
+
+	// Parse NIF and collect texture paths on the main thread (fast, ~1ms).
+	nifly::NifFile nif;
+	std::fstream file;
+	PlatformUtil::OpenFileStream(file, nifPath, std::ios::in | std::ios::binary);
+	if (nif.Load(file))
+		return;
+
+	std::vector<std::string> texPaths;
+	for (auto& shapeName : nif.GetShapeNames()) {
+		auto shape = nif.FindBlockByName<nifly::NiShape>(shapeName);
+		if (!shape) continue;
+		auto* shader = nif.GetShader(shape);
+		if (!shader) continue;
+
+		for (int i = 0; i < 10; i++) {
+			std::string texPath;
+			nif.GetTextureSlot(shape, texPath, i);
+			if (!texPath.empty()) {
+				texPath = std::regex_replace(texPath, std::regex("\\\\+"), "/");
+				texPath = std::regex_replace(texPath, std::regex("^(.*?)/textures/", std::regex_constants::icase), "");
+				texPath = std::regex_replace(texPath, std::regex("^/+"), "");
+				texPath = std::regex_replace(texPath, std::regex("^(?!^textures/)", std::regex_constants::icase), "textures/");
+				texPaths.push_back(baseGamePath + texPath);
+			}
+		}
+	}
+
+	// Read texture file data in the background (file I/O only, no GL).
+	if (!texPaths.empty()) {
+		std::thread([texPaths = std::move(texPaths)]() {
+			ResourceLoader::PrefetchTexturesParallel(texPaths);
+		}).detach();
+	}
+#endif
+}
+
 void BodySlideApp::ShowPreview() {
 	if (preview)
 		return;
 
-	int x = BodySlideConfig.GetIntValue("PreviewFrame.x");
-	int y = BodySlideConfig.GetIntValue("PreviewFrame.y");
 	int w = BodySlideConfig.GetIntValue("PreviewFrame.width");
 	int h = BodySlideConfig.GetIntValue("PreviewFrame.height");
 	std::string maximized = BodySlideConfig["PreviewFrame.maximized"];
 
-	preview = new PreviewWindow(wxPoint(x, y), wxSize(w, h), this);
+#ifndef _WINDOWS
+	// On Linux, position the preview window relative to the main BodySlide window
+	// to avoid multi-monitor/Wayland coordinate issues.
+	wxPoint pos = wxDefaultPosition;
+	if (sliderView) {
+		wxRect mainRect = sliderView->GetScreenRect();
+		pos = wxPoint(mainRect.GetRight() + 10, mainRect.GetTop());
+	}
+#else
+	wxPoint pos(BodySlideConfig.GetIntValue("PreviewFrame.x"),
+				BodySlideConfig.GetIntValue("PreviewFrame.y"));
+#endif
+
+	preview = new PreviewWindow(pos, wxSize(w, h), this);
 	if (maximized == "true")
 		preview->Maximize();
 }
@@ -1808,10 +2016,13 @@ void BodySlideApp::InitPreview() {
 
 	UpdateMeshesFromSet();
 
+	preview->SetNormalsGenerationLayers(activeSet.GetNormalsGenLayers());
+
+	// Texture data was prefetched in the background during ActivateOutfit,
+	// so AddNifShapeTextures will find data in the static prefetch cache
+	// and only need to do fast GL uploads (no file I/O).
 	for (auto& s : PreviewMod.GetShapeNames())
 		preview->AddNifShapeTextures(&PreviewMod, s);
-
-	preview->SetNormalsGenerationLayers(activeSet.GetNormalsGenLayers());
 
 	preview->Refresh();
 }
@@ -2075,11 +2286,11 @@ bool BodySlideApp::SetDefaultConfig() {
 	}
 #else
 	// Initialize MO2 VFS if configured via settings
-	if (!Config["MO2ProfilePath"].empty()) {
+	if (!Config["MO2/ProfilePath"].empty()) {
 		InitMO2Profile();
 
-		if (Config["GameDataPath"].empty() && !Config["MO2GameDataDir"].empty())
-			Config.SetDefaultValue("GameDataPath", Config["MO2GameDataDir"]);
+		if (Config["GameDataPath"].empty() && !Config["MO2/GameDataDir"].empty())
+			Config.SetDefaultValue("GameDataPath", Config["MO2/GameDataDir"]);
 	}
 #endif
 
@@ -2352,27 +2563,126 @@ void BodySlideApp::InitLanguage() {
 
 void BodySlideApp::LoadAllCategories() {
 	wxLogMessage("Loading all slider categories...");
+
+	std::string baseCatPath;
 #ifndef _WINDOWS
-	cCollection.LoadCategories(PlatformUtil::ResolveCaseInsensitivePath(GetProjectPath() + "/SliderCategories"));
+	baseCatPath = PlatformUtil::ResolveCaseInsensitivePath(GetProjectPath() + "/SliderCategories");
 #else
-	cCollection.LoadCategories(GetProjectPath() + "/SliderCategories");
+	baseCatPath = GetProjectPath() + "/SliderCategories";
 #endif
 
 #ifndef _WINDOWS
-	if (mo2Vfs && mo2Profile) {
-		std::string bsSubdir = "Tools/BodySlide";
-		if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
-			bsSubdir = "CalienteTools/BodySlide";
+	if (dataCache && dataCache->IsOpen()) {
+		// Collect all category XML files
+		wxArrayString files;
+		wxDir::GetAllFiles(wxString::FromUTF8(baseCatPath), &files, "*.xml");
 
-		auto enabledMods = mo2Profile->EnabledMods();
-		for (auto* mod : enabledMods) {
-			namespace fs = std::filesystem;
-			fs::path catDir = mod->path / bsSubdir / "SliderCategories";
-			if (fs::exists(catDir) && fs::is_directory(catDir))
-				cCollection.LoadCategories(catDir.string());
+		if (mo2Vfs && mo2Profile) {
+			std::string bsSubdir = "Tools/BodySlide";
+			if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+				bsSubdir = "CalienteTools/BodySlide";
+
+			auto enabledMods = mo2Profile->EnabledMods();
+			for (auto* mod : enabledMods) {
+				namespace fs = std::filesystem;
+				fs::path catDir = mod->path / bsSubdir / "SliderCategories";
+				if (fs::exists(catDir) && fs::is_directory(catDir))
+					wxDir::GetAllFiles(wxString::FromUTF8(catDir.string()), &files, "*.xml");
+			}
 		}
+
+		std::vector<std::string> filePaths;
+		for (auto& f : files)
+			filePaths.push_back(std::string(f.ToUTF8()));
+
+		dataCache->BeginTransaction();
+		dataCache->PurgeStaleFiles(filePaths, "category");
+
+		// Bulk: get all cached file info in one query
+		auto cachedFiles = dataCache->GetCachedFiles("category");
+
+		// stat() all files and determine freshness in C++
+		std::set<std::string> freshFiles;
+		std::vector<std::string> staleFilePaths;
+		for (auto& fp : filePaths) {
+			struct stat st;
+			if (stat(fp.c_str(), &st) != 0)
+				continue;
+			auto it = cachedFiles.find(fp);
+			if (it != cachedFiles.end() &&
+				it->second.mtime == static_cast<int64_t>(st.st_mtime) &&
+				it->second.fileSize == static_cast<int64_t>(st.st_size)) {
+				freshFiles.insert(fp);
+			}
+			else {
+				staleFilePaths.push_back(fp);
+			}
+		}
+
+		// Bulk: get all cached categories in one query, filter to fresh files
+		if (!freshFiles.empty()) {
+			auto allCached = dataCache->GetAllCachedCategories();
+			for (auto& c : allCached) {
+				if (freshFiles.find(c.sourceFile) == freshFiles.end())
+					continue;
+				cCollection.AddCategorySlider(c.categoryName, c.sliderName, c.displayName, c.isHidden);
+			}
+		}
+
+		// Parse only stale files
+		for (auto& fp : staleFilePaths) {
+			SliderCategoryFile catFile(fp);
+			if (catFile.fail())
+				continue;
+
+			std::vector<std::string> catNames;
+			catFile.GetCategoryNames(catNames);
+
+			std::vector<SliderSetCache::CachedCategorySlider> toStore;
+			for (auto& catName : catNames) {
+				SliderCategory sliderCat;
+				catFile.GetCategory(catName, sliderCat);
+
+				std::vector<std::string> sliders;
+				sliderCat.GetSliders(sliders);
+				bool hidden = sliderCat.GetHidden();
+
+				for (auto& slider : sliders) {
+					std::string displayName = sliderCat.GetSliderDisplayName(slider);
+					cCollection.AddCategorySlider(catName, slider, displayName, hidden);
+					toStore.push_back({catName, slider, displayName, hidden});
+				}
+			}
+
+			struct stat st;
+			if (stat(fp.c_str(), &st) == 0)
+				dataCache->StoreCategories(fp, static_cast<int64_t>(st.st_mtime), static_cast<int64_t>(st.st_size), toStore);
+		}
+
+		dataCache->CommitTransaction();
+		wxLogMessage("Cache: %zu/%zu fresh category files", freshFiles.size(), files.size());
 	}
+	else
 #endif
+	{
+		cCollection.LoadCategories(baseCatPath);
+
+#ifndef _WINDOWS
+		if (mo2Vfs && mo2Profile) {
+			std::string bsSubdir = "Tools/BodySlide";
+			if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+				bsSubdir = "CalienteTools/BodySlide";
+
+			auto enabledMods = mo2Profile->EnabledMods();
+			for (auto* mod : enabledMods) {
+				namespace fs = std::filesystem;
+				fs::path catDir = mod->path / bsSubdir / "SliderCategories";
+				if (fs::exists(catDir) && fs::is_directory(catDir))
+					cCollection.LoadCategories(catDir.string());
+			}
+		}
+#endif
+	}
 }
 
 void BodySlideApp::SetPresetGroups(const std::string& setName) {
@@ -2403,33 +2713,128 @@ void BodySlideApp::SetPresetGroups(const std::string& setName) {
 void BodySlideApp::LoadAllGroups() {
 	wxLogMessage("Loading all slider groups...");
 	gCollection.Clear();
+
+	std::string baseGrpPath;
 #ifndef _WINDOWS
-	gCollection.LoadGroups(PlatformUtil::ResolveCaseInsensitivePath(GetProjectPath() + "/SliderGroups"));
+	baseGrpPath = PlatformUtil::ResolveCaseInsensitivePath(GetProjectPath() + "/SliderGroups");
 #else
-	gCollection.LoadGroups(GetProjectPath() + "/SliderGroups");
+	baseGrpPath = GetProjectPath() + "/SliderGroups";
 #endif
 
 #ifndef _WINDOWS
-	if (mo2Vfs && mo2Profile) {
-		std::string bsSubdir = "Tools/BodySlide";
-		if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
-			bsSubdir = "CalienteTools/BodySlide";
+	if (dataCache && dataCache->IsOpen()) {
+		// Collect all group XML files
+		wxArrayString files;
+		wxDir::GetAllFiles(wxString::FromUTF8(baseGrpPath), &files, "*.xml");
 
-		auto enabledMods = mo2Profile->EnabledMods();
-		for (auto* mod : enabledMods) {
-			namespace fs = std::filesystem;
-			fs::path grpDir = mod->path / bsSubdir / "SliderGroups";
-			if (fs::exists(grpDir) && fs::is_directory(grpDir))
-				gCollection.LoadGroups(grpDir.string());
+		if (mo2Vfs && mo2Profile) {
+			std::string bsSubdir = "Tools/BodySlide";
+			if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+				bsSubdir = "CalienteTools/BodySlide";
+
+			auto enabledMods = mo2Profile->EnabledMods();
+			for (auto* mod : enabledMods) {
+				namespace fs = std::filesystem;
+				fs::path grpDir = mod->path / bsSubdir / "SliderGroups";
+				if (fs::exists(grpDir) && fs::is_directory(grpDir))
+					wxDir::GetAllFiles(wxString::FromUTF8(grpDir.string()), &files, "*.xml");
+			}
 		}
+
+		std::vector<std::string> filePaths;
+		for (auto& f : files)
+			filePaths.push_back(std::string(f.ToUTF8()));
+
+		dataCache->BeginTransaction();
+		dataCache->PurgeStaleFiles(filePaths, "group");
+
+		// Bulk: get all cached file info in one query
+		auto cachedFiles = dataCache->GetCachedFiles("group");
+
+		// stat() all files and determine freshness in C++
+		std::set<std::string> freshFiles;
+		std::vector<std::string> staleFilePaths;
+		for (auto& fp : filePaths) {
+			struct stat st;
+			if (stat(fp.c_str(), &st) != 0)
+				continue;
+			auto it = cachedFiles.find(fp);
+			if (it != cachedFiles.end() &&
+				it->second.mtime == static_cast<int64_t>(st.st_mtime) &&
+				it->second.fileSize == static_cast<int64_t>(st.st_size)) {
+				freshFiles.insert(fp);
+			}
+			else {
+				staleFilePaths.push_back(fp);
+			}
+		}
+
+		// Bulk: get all cached groups in one query, filter to fresh files
+		if (!freshFiles.empty()) {
+			auto allCached = dataCache->GetAllCachedGroups();
+			for (auto& m : allCached) {
+				if (freshFiles.find(m.sourceFile) == freshFiles.end())
+					continue;
+				gCollection.AddGroupMember(m.groupName, m.memberName);
+			}
+		}
+
+		// Parse only stale files
+		for (auto& fp : staleFilePaths) {
+			SliderSetGroupFile groupFile(fp);
+			if (groupFile.fail())
+				continue;
+
+			std::vector<std::string> groupNames;
+			groupFile.GetGroupNames(groupNames);
+
+			std::vector<SliderSetCache::CachedGroupMember> toStore;
+			for (auto& gName : groupNames) {
+				SliderSetGroup ssg;
+				groupFile.GetGroup(gName, ssg);
+
+				std::vector<std::string> members;
+				ssg.GetMembers(members);
+				for (auto& member : members) {
+					gCollection.AddGroupMember(gName, member);
+					toStore.push_back({gName, member});
+				}
+			}
+
+			struct stat st;
+			if (stat(fp.c_str(), &st) == 0)
+				dataCache->StoreGroups(fp, static_cast<int64_t>(st.st_mtime), static_cast<int64_t>(st.st_size), toStore);
+		}
+
+		dataCache->CommitTransaction();
+		wxLogMessage("Cache: %zu/%zu fresh group files", freshFiles.size(), files.size());
 	}
+	else
 #endif
+	{
+		gCollection.LoadGroups(baseGrpPath);
+
+#ifndef _WINDOWS
+		if (mo2Vfs && mo2Profile) {
+			std::string bsSubdir = "Tools/BodySlide";
+			if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
+				bsSubdir = "CalienteTools/BodySlide";
+
+			auto enabledMods = mo2Profile->EnabledMods();
+			for (auto* mod : enabledMods) {
+				namespace fs = std::filesystem;
+				fs::path grpDir = mod->path / bsSubdir / "SliderGroups";
+				if (fs::exists(grpDir) && fs::is_directory(grpDir))
+					gCollection.LoadGroups(grpDir.string());
+			}
+		}
+#endif
+	}
 
 	ungroupedOutfits.clear();
+	auto groupedOutfits = gCollection.GetAllGroupedOutfits();
 	for (auto& o : outfitNameSource) {
-		std::vector<std::string> groups;
-		gCollection.GetOutfitGroups(o.first, groups);
-		if (groups.empty())
+		if (groupedOutfits.find(o.first) == groupedOutfits.end())
 			ungroupedOutfits.push_back(o.first);
 	}
 
@@ -4183,14 +4588,30 @@ void BodySlideFrame::PopulateOutfitList(const wxArrayString& items, const wxStri
 	if (!outfitChoice)
 		return;
 
-	// Skip expensive Clear+Append if the list hasn't actually changed.
-	// On GTK3, GtkComboBox model rebuild for thousands of items is very slow.
+#ifndef _WINDOWS
+	// GTK3: GtkComboBox is extremely slow with thousands of items (~1s for 4000).
+	// Always store the full list for the search dialog, but only populate
+	// the GtkComboBox when the list is small enough.
+	outfitSearchItems = items;
+	outfitSearchSelection = items.Index(selectItem);
+
+	static constexpr size_t GTK_COMBO_MAX_ITEMS = 500;
+
+	if (items.size() > GTK_COMBO_MAX_ITEMS) {
+		outfitChoice->Clear();
+		if (!selectItem.empty()) {
+			outfitChoice->Append(selectItem);
+			outfitChoice->SetSelection(0);
+		}
+		return;
+	}
+
+	// For small lists (filtered results), populate normally with GTK optimization
 	bool needsRebuild = false;
 	if (static_cast<size_t>(outfitChoice->GetCount()) != items.size()) {
 		needsRebuild = true;
 	}
 	else {
-		// Quick check: compare first, last, and middle items
 		size_t n = items.size();
 		if (n > 0) {
 			if (outfitChoice->GetString(0) != items[0] ||
@@ -4202,24 +4623,14 @@ void BodySlideFrame::PopulateOutfitList(const wxArrayString& items, const wxStri
 	}
 
 	if (needsRebuild) {
-#ifndef _WINDOWS
-		// GTK optimization: detach the model from GtkComboBox, modify it
-		// directly via GTK APIs, then reattach. GtkComboBox recalculates
-		// popup sizing on every row-inserted/row-deleted signal. With
-		// thousands of items, deferred processing causes a multi-second
-		// UI freeze. Detaching suppresses all combo signals during bulk ops.
 		GtkWidget* gtkCombo = static_cast<GtkWidget*>(outfitChoice->GetHandle());
 		GtkTreeModel* model = gtk_combo_box_get_model(GTK_COMBO_BOX(gtkCombo));
 		GtkListStore* store = GTK_LIST_STORE(model);
 
-		// Keep model alive while detached
 		g_object_ref(model);
 		gtk_combo_box_set_model(GTK_COMBO_BOX(gtkCombo), nullptr);
-
-		// Clear and repopulate using GTK API directly (not wx)
 		gtk_list_store_clear(store);
 
-		// Find text column — wxChoice on GTK typically uses column 0
 		int textCol = 0;
 		int nCols = gtk_tree_model_get_n_columns(model);
 		for (int c = 0; c < nCols; c++) {
@@ -4235,16 +4646,43 @@ void BodySlideFrame::PopulateOutfitList(const wxArrayString& items, const wxStri
 			gtk_list_store_set(store, &iter, textCol, items[i].utf8_str().data(), -1);
 		}
 
-		// Reattach — one recalculation
 		gtk_combo_box_set_model(GTK_COMBO_BOX(gtkCombo), model);
 		g_object_unref(model);
 		outfitChoice->InvalidateBestSize();
+	}
+
+	if (!outfitChoice->SetStringSelection(selectItem)) {
+		int i = wxNOT_FOUND;
+		if (selectItem.empty())
+			i = outfitChoice->Append("");
+		else if (selectItem.First('['))
+			i = outfitChoice->Append("[" + selectItem + "]");
+		else
+			i = outfitChoice->Append(selectItem);
+		outfitChoice->SetSelection(i);
+	}
 #else
+	// Windows: wxChoice handles thousands of items fine
+	bool needsRebuild = false;
+	if (static_cast<size_t>(outfitChoice->GetCount()) != items.size()) {
+		needsRebuild = true;
+	}
+	else {
+		size_t n = items.size();
+		if (n > 0) {
+			if (outfitChoice->GetString(0) != items[0] ||
+				outfitChoice->GetString(n - 1) != items[n - 1])
+				needsRebuild = true;
+			if (!needsRebuild && n > 2 && outfitChoice->GetString(n / 2) != items[n / 2])
+				needsRebuild = true;
+		}
+	}
+
+	if (needsRebuild) {
 		outfitChoice->Freeze();
 		outfitChoice->Clear();
 		outfitChoice->Append(items);
 		outfitChoice->Thaw();
-#endif
 	}
 
 	if (!outfitChoice->SetStringSelection(selectItem)) {
@@ -4258,6 +4696,7 @@ void BodySlideFrame::PopulateOutfitList(const wxArrayString& items, const wxStri
 
 		outfitChoice->SetSelection(i);
 	}
+#endif
 }
 
 void BodySlideFrame::PopulatePresetList(const wxArrayString& items, const wxString& selectItem) {
@@ -5454,9 +5893,9 @@ void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 				// Parse the MO2 ini directly from the user-provided instance path
 				MO2::InstanceInfo inst;
 				if (MO2::AutoDetect::ParseInstance(mo2InstPath.ToStdString(), inst)) {
-					Config.SetValue("MO2ModsDir", inst.modsDir.string());
-					Config.SetValue("MO2GameDataDir", inst.gameDataDir.string());
-					Config.SetValue("MO2ProfilePath", (inst.instanceDir / "profiles" / mo2ProfileName.ToStdString()).string());
+					Config.SetValue("MO2/ModsDir", inst.modsDir.string());
+					Config.SetValue("MO2/GameDataDir", inst.gameDataDir.string());
+					Config.SetValue("MO2/ProfilePath", (inst.instanceDir / "profiles" / mo2ProfileName.ToStdString()).string());
 
 					// Set game data path if not already set
 					if (!inst.gameDataDir.empty() && dpGameDataPath->GetPath().IsEmpty())
@@ -5474,6 +5913,11 @@ void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 
 			Config.SaveConfig(Config["AppDir"] + "/Config.xml");
 			app->InitArchives();
+
+#ifndef _WINDOWS
+			// Re-initialize cache (may point to different DB if profile/instance changed)
+			app->InitCache();
+#endif
 
 			// Reload all data so changes take effect without restart
 			app->LoadAllCategories();

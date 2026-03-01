@@ -54,6 +54,12 @@ public:
 
 	int GetGroupMembers(const std::string& groupName, std::vector<std::string>& outMembers);
 	int GetGroupMembers(const std::string& groupName, std::unordered_set<std::string>& outMembers);
+
+	// Add a single member to a group (creates group if it doesn't exist)
+	void AddGroupMember(const std::string& groupName, const std::string& memberName);
+
+	// Returns the set of all outfit names that belong to at least one group
+	std::unordered_set<std::string> GetAllGroupedOutfits();
 };
 
 

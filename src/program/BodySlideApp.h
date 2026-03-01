@@ -34,6 +34,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "../FSEngine/FSManager.h"
 #include "../utils/MO2ProfileParser.h"
 #include "../utils/MO2AutoDetect.h"
+#include "../utils/SliderSetCache.h"
 
 #include <wx/clrpicker.h>
 #include <wx/cmdline.h>
@@ -82,6 +83,9 @@ class BodySlideApp : public wxApp {
 	/* MO2/Fluorine VFS */
 	std::unique_ptr<MO2::VirtualFS> mo2Vfs;
 	std::unique_ptr<MO2::Profile> mo2Profile;
+
+	/* Data Cache */
+	std::unique_ptr<SliderSetCache> dataCache;
 #endif
 
 	/* Data Items */
@@ -135,6 +139,7 @@ public:
 
 #ifndef _WINDOWS
 	bool InitMO2Profile();
+	void InitCache();
 	bool HasVFS() const { return mo2Vfs != nullptr; }
 	std::vector<std::string> GetVFSArchiveList() const;
 #endif
@@ -195,6 +200,7 @@ public:
 	void CopySliderValues(bool toHigh);
 	void ShowPreview();
 	void InitPreview();
+	void PrefetchOutfitTextures();
 	void CleanupPreview();
 	void ClosePreview() {
 		// Calling Close() will cause PreviewClosed() to be called,
@@ -337,6 +343,12 @@ public:
 
 	wxCheckListBox* batchBuildList = nullptr;
 	wxMenu* fileCollisionMenu = nullptr;
+
+#ifndef _WINDOWS
+	// Full outfit list for the search dialog (wxChoice may only hold current selection on GTK)
+	wxArrayString outfitSearchItems;
+	int outfitSearchSelection = 0;
+#endif
 
 	BodySlideFrame(BodySlideApp* app, const wxSize& size);
 	~BodySlideFrame() {}

@@ -62,6 +62,10 @@ public:
 
 	int GetCategorySliders(const std::string& categoryName, std::vector<std::string>& outSliders);
 	int GetCategorySliders(const std::string& categoryName, std::unordered_set<std::string>& outSliders);
+
+	// Add a single slider to a category (creates category if it doesn't exist)
+	void AddCategorySlider(const std::string& categoryName, const std::string& sliderName,
+						   const std::string& displayName, bool hidden);
 };
 
 

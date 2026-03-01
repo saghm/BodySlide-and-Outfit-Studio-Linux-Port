@@ -687,11 +687,11 @@ bool OutfitStudio::SetDefaultConfig() {
 
 #ifndef _WINDOWS
 	// Initialize MO2 VFS if configured via settings
-	if (!Config["MO2ProfilePath"].empty()) {
+	if (!Config["MO2/ProfilePath"].empty()) {
 		InitMO2Profile();
 
-		if (Config["GameDataPath"].empty() && !Config["MO2GameDataDir"].empty())
-			Config.SetDefaultValue("GameDataPath", Config["MO2GameDataDir"]);
+		if (Config["GameDataPath"].empty() && !Config["MO2/GameDataDir"].empty())
+			Config.SetDefaultValue("GameDataPath", Config["MO2/GameDataDir"]);
 	}
 #endif
 
@@ -955,9 +955,9 @@ void OutfitStudio::InitLanguage() {
 
 #ifndef _WINDOWS
 bool OutfitStudio::InitMO2Profile() {
-	std::string profilePath = Config["MO2ProfilePath"];
-	std::string modsDir = Config["MO2ModsDir"];
-	std::string gameDataDir = Config["MO2GameDataDir"];
+	std::string profilePath = Config["MO2/ProfilePath"];
+	std::string modsDir = Config["MO2/ModsDir"];
+	std::string gameDataDir = Config["MO2/GameDataDir"];
 
 	if (profilePath.empty() || modsDir.empty())
 		return false;

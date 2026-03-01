@@ -50,6 +50,7 @@ set(commonsources
 	lib/SOIL2/image_helper.c
 	lib/SOIL2/SOIL2.c
 	lib/TinyXML-2/tinyxml2.cpp
+	lib/SQLite/sqlite3.c
 	src/components/Anim.cpp
 	src/components/Automorph.cpp
 	src/components/DiffData.cpp
@@ -111,6 +112,7 @@ set(BSsources
 	src/program/PreviewWindow.cpp
 	src/ui/wxNormalsGenDlg.cpp
 	src/components/BuildSelection.cpp
+	src/utils/SliderSetCache.cpp
 	)
 
 add_executable(OutfitStudio ${OSsources})
@@ -138,12 +140,14 @@ target_include_directories(OutfitStudio PUBLIC
 	lib/nifly/include
 	lib/nifly/external
 	lib/TinyXML-2
+	lib/SQLite
 	)
 target_include_directories(BodySlide PUBLIC
 	lib/gli
 	lib/nifly/include
 	lib/nifly/external
 	lib/TinyXML-2
+	lib/SQLite
 	)
 
 target_link_libraries(OutfitStudio

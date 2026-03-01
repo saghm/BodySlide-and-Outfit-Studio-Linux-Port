@@ -10,6 +10,7 @@ See the included LICENSE file
 #include "../FSEngine/FSEngine.h"
 #include "../FSEngine/FSManager.h"
 
+#include <fstream>
 #include <wx/filename.h>
 #include <wx/log.h>
 
@@ -29,11 +30,115 @@ ResourceLoader::~ResourceLoader() {
 }
 
 bool ResourceLoader::extChecked = false;
+std::mutex ResourceLoader::s_prefetchMutex;
+std::unordered_map<std::string, ResourceLoader::RawTextureData> ResourceLoader::s_prefetchCache;
+
+// Read raw texture file data, resolving through direct path, VFS, and BSA.
+// Does NO GL calls — thread-safe for background use.
+// Uses only std:: types (no wx) for thread safety.
+ResourceLoader::RawTextureData ResourceLoader::ReadTextureFileData(const std::string& inFileName) {
+	RawTextureData result;
+
+	// Extract file extension without wx
+	auto dotPos = inFileName.rfind('.');
+	if (dotPos != std::string::npos) {
+		result.ext = inFileName.substr(dotPos + 1);
+		for (auto& c : result.ext)
+			c = std::tolower(c);
+	}
+
+	// Read a file into a byte vector
+	auto readFile = [](const std::string& path) -> std::vector<uint8_t> {
+		std::ifstream f(path, std::ios::binary | std::ios::ate);
+		if (!f.is_open())
+			return {};
+		auto size = f.tellg();
+		if (size <= 0)
+			return {};
+		std::vector<uint8_t> data(size);
+		f.seekg(0);
+		f.read(reinterpret_cast<char*>(data.data()), size);
+		return data;
+	};
+
+#ifndef _WINDOWS
+	bool skipDirectPath = MO2::g_ActiveVFS != nullptr;
+#else
+	bool skipDirectPath = false;
+#endif
+
+	if (!skipDirectPath) {
+		result.data = readFile(inFileName);
+		if (!result.data.empty())
+			return result;
+	}
+
+	// Try MO2 VFS loose file resolution
+#ifndef _WINDOWS
+	if (MO2::g_ActiveVFS) {
+		std::string relPath = inFileName;
+		std::string gdp = Config["GameDataPath"];
+		if (!gdp.empty() && relPath.find(gdp) == 0)
+			relPath = relPath.substr(gdp.size());
+
+		auto physPath = MO2::g_ActiveVFS->GetPhysicalPath(relPath);
+		if (!physPath.empty()) {
+			result.data = readFile(physPath.string());
+			if (!result.data.empty())
+				return result;
+		}
+	}
+#endif
+
+	// Try BSA archive scan (use std::string, not wxString)
+	if (Config.MatchValue("BSATextureScan", "true") && !Config["GameDataPath"].empty()) {
+		std::string texFile = inFileName;
+		std::string gdp = Config["GameDataPath"];
+		if (!gdp.empty()) {
+			auto pos = texFile.find(gdp);
+			if (pos == 0)
+				texFile = texFile.substr(gdp.size());
+		}
+		// Normalize backslashes to forward slashes
+		for (auto& c : texFile)
+			if (c == '\\') c = '/';
+
+		for (FSArchiveFile* archive : FSManager::archiveList()) {
+			if (archive && archive->hasFile(texFile)) {
+				wxMemoryBuffer outData;
+				archive->fileContents(texFile, outData);
+				if (!outData.IsEmpty()) {
+					result.data.resize(outData.GetDataLen());
+					memcpy(result.data.data(), outData.GetData(), outData.GetDataLen());
+					return result;
+				}
+			}
+		}
+	}
+
+	return result;
+}
+
+void ResourceLoader::PrefetchTexturesParallel(const std::vector<std::string>& fileNames) {
+	for (auto& name : fileNames) {
+		// Skip if already prefetched
+		{
+			std::lock_guard<std::mutex> lock(s_prefetchMutex);
+			if (s_prefetchCache.find(name) != s_prefetchCache.end())
+				continue;
+		}
+
+		RawTextureData data = ReadTextureFileData(name);
+		if (!data.data.empty()) {
+			std::lock_guard<std::mutex> lock(s_prefetchMutex);
+			s_prefetchCache[name] = std::move(data);
+		}
+	}
+}
 
 GLuint ResourceLoader::LoadTexture(const std::string& inFileName, bool isCubeMap, bool reloadTextures) {
 	auto ti = textures.find(inFileName);
 	if (!reloadTextures) {
-		// Return existing texture index
 		if (ti != textures.end())
 			return ti->second;
 	}
@@ -44,26 +149,58 @@ GLuint ResourceLoader::LoadTexture(const std::string& inFileName, bool isCubeMap
 
 	GLuint textureID = 0;
 
-	// Get existing index to overwrite texture data for, otherwise generate new index later
 	if (reloadTextures && ti != textures.end())
 		textureID = ti->second;
 
-	// All textures (GLI)
-	if (fileExtStr == "dds" || fileExtStr == "ktx")
-		textureID = GLI_load_texture(inFileName, textureID);
+	// Check prefetch cache first (populated by background threads)
+	RawTextureData prefetched;
+	{
+		std::lock_guard<std::mutex> lock(s_prefetchMutex);
+		auto pi = s_prefetchCache.find(inFileName);
+		if (pi != s_prefetchCache.end()) {
+			prefetched = std::move(pi->second);
+			s_prefetchCache.erase(pi);
+		}
+	}
 
-	// Cubemap fallback (SOIL)
-	if (!textureID && isCubeMap)
-		textureID = SOIL_load_OGL_single_cubemap(inFileName.c_str(), SOIL_DDS_CUBEMAP_FACE_ORDER, SOIL_LOAD_AUTO, textureID, SOIL_FLAG_GL_MIPMAPS);
+	if (!prefetched.data.empty()) {
+		// Data already in memory — just do the fast GL upload
+		if (prefetched.ext == "dds" || prefetched.ext == "ktx")
+			textureID = GLI_load_texture_from_memory((char*)prefetched.data.data(), prefetched.data.size(), textureID);
 
-	// Texture and image fallback (SOIL)
-	if (!textureID)
-		textureID = SOIL_load_OGL_texture(inFileName.c_str(), SOIL_LOAD_AUTO, textureID, SOIL_FLAG_TEXTURE_REPEATS | SOIL_FLAG_MIPMAPS | SOIL_FLAG_GL_MIPMAPS);
+		if (!textureID && isCubeMap)
+			textureID = SOIL_load_OGL_single_cubemap_from_memory(prefetched.data.data(), prefetched.data.size(), SOIL_DDS_CUBEMAP_FACE_ORDER, SOIL_LOAD_AUTO, textureID, SOIL_FLAG_GL_MIPMAPS);
 
-	// Try MO2 VFS loose file resolution before archive scan
+		if (!textureID)
+			textureID = SOIL_load_OGL_texture_from_memory(prefetched.data.data(), prefetched.data.size(), SOIL_LOAD_AUTO, textureID, SOIL_FLAG_TEXTURE_REPEATS | SOIL_FLAG_MIPMAPS | SOIL_FLAG_GL_MIPMAPS);
+
+		if (textureID) {
+			textures[inFileName] = textureID;
+			return textureID;
+		}
+	}
+
+	// No prefetched data — fall back to synchronous load
+
+#ifndef _WINDOWS
+	// When VFS is active, skip direct-path attempts for game data textures
+	if (!MO2::g_ActiveVFS) {
+#endif
+		if (fileExtStr == "dds" || fileExtStr == "ktx")
+			textureID = GLI_load_texture(inFileName, textureID);
+
+		if (!textureID && isCubeMap)
+			textureID = SOIL_load_OGL_single_cubemap(inFileName.c_str(), SOIL_DDS_CUBEMAP_FACE_ORDER, SOIL_LOAD_AUTO, textureID, SOIL_FLAG_GL_MIPMAPS);
+
+		if (!textureID)
+			textureID = SOIL_load_OGL_texture(inFileName.c_str(), SOIL_LOAD_AUTO, textureID, SOIL_FLAG_TEXTURE_REPEATS | SOIL_FLAG_MIPMAPS | SOIL_FLAG_GL_MIPMAPS);
+#ifndef _WINDOWS
+	}
+#endif
+
+	// Try MO2 VFS loose file resolution
 #ifndef _WINDOWS
 	if (!textureID && MO2::g_ActiveVFS) {
-		// Strip GameDataPath prefix to get relative path
 		std::string relPath = inFileName;
 		std::string gdp = Config["GameDataPath"];
 		if (!gdp.empty() && relPath.find(gdp) == 0)
@@ -82,6 +219,7 @@ GLuint ResourceLoader::LoadTexture(const std::string& inFileName, bool isCubeMap
 	}
 #endif
 
+	// Try BSA archive scan
 	if (!textureID && Config.MatchValue("BSATextureScan", "true")) {
 		if (Config["GameDataPath"].empty()) {
 			wxLogWarning("Texture file '%s' not found.", inFileName);
@@ -97,7 +235,6 @@ GLuint ResourceLoader::LoadTexture(const std::string& inFileName, bool isCubeMap
 				if (archive->hasFile(texFile.ToStdString())) {
 					wxMemoryBuffer outData;
 					archive->fileContents(texFile.ToStdString(), outData);
-
 					if (!outData.IsEmpty()) {
 						data = std::move(outData);
 						break;
@@ -109,21 +246,14 @@ GLuint ResourceLoader::LoadTexture(const std::string& inFileName, bool isCubeMap
 		if (!data.IsEmpty()) {
 			uint8_t* texBuffer = static_cast<uint8_t*>(data.GetData());
 
-			// All textures (GLI)
 			if (fileExtStr == "dds" || fileExtStr == "ktx")
 				textureID = GLI_load_texture_from_memory((char*)texBuffer, data.GetDataLen(), textureID);
 
-			// Cubemap fallback (SOIL)
 			if (!textureID && isCubeMap)
 				textureID = SOIL_load_OGL_single_cubemap_from_memory(texBuffer, data.GetDataLen(), SOIL_DDS_CUBEMAP_FACE_ORDER, SOIL_LOAD_AUTO, textureID, SOIL_FLAG_GL_MIPMAPS);
 
-			// Texture and image fallback (SOIL)
 			if (!textureID)
-				textureID = SOIL_load_OGL_texture_from_memory(texBuffer,
-															  data.GetDataLen(),
-															  SOIL_LOAD_AUTO,
-															  textureID,
-															  SOIL_FLAG_TEXTURE_REPEATS | SOIL_FLAG_MIPMAPS | SOIL_FLAG_GL_MIPMAPS);
+				textureID = SOIL_load_OGL_texture_from_memory(texBuffer, data.GetDataLen(), SOIL_LOAD_AUTO, textureID, SOIL_FLAG_TEXTURE_REPEATS | SOIL_FLAG_MIPMAPS | SOIL_FLAG_GL_MIPMAPS);
 		}
 		else {
 			wxLogWarning("Texture file '%s' not found.", inFileName);
@@ -136,7 +266,6 @@ GLuint ResourceLoader::LoadTexture(const std::string& inFileName, bool isCubeMap
 	}
 
 	textures[inFileName] = textureID;
-
 	return textureID;
 }
 

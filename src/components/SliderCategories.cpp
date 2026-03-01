@@ -88,6 +88,21 @@ int SliderCategoryCollection::SetCategoryHidden(const std::string& categoryName,
 	return 0;
 }
 
+void SliderCategoryCollection::AddCategorySlider(const std::string& categoryName, const std::string& sliderName,
+												  const std::string& displayName, bool hidden) {
+	auto it = categories.find(categoryName);
+	if (it == categories.end()) {
+		SliderCategory newCat;
+		newCat.SetName(categoryName);
+		newCat.SetHidden(hidden);
+		newCat.AddSliders({sliderName});
+		categories[categoryName] = std::move(newCat);
+	}
+	else {
+		it->second.AddSliders({sliderName});
+	}
+}
+
 void SliderCategory::MergeSliders(const SliderCategory& sourceCategory) {
 	for (size_t i = 0; i < sourceCategory.sliders.size(); i++) {
 		auto& sliderName = sourceCategory.sliders[i];

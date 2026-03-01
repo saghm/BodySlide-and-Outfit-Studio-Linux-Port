@@ -68,6 +68,29 @@ void SliderSetGroup::MergeMembers(const SliderSetGroup& sourceGroup) {
 	}
 }
 
+void SliderSetGroupCollection::AddGroupMember(const std::string& groupName, const std::string& memberName) {
+	auto it = groups.find(groupName);
+	if (it == groups.end()) {
+		SliderSetGroup newGroup;
+		newGroup.SetName(groupName);
+		newGroup.AddMembers({memberName});
+		groups[groupName] = std::move(newGroup);
+	}
+	else {
+		it->second.AddMembers({memberName});
+	}
+}
+
+std::unordered_set<std::string> SliderSetGroupCollection::GetAllGroupedOutfits() {
+	std::unordered_set<std::string> result;
+	for (auto& g : groups) {
+		std::unordered_set<std::string> members;
+		g.second.GetMembers(members);
+		result.insert(members.begin(), members.end());
+	}
+	return result;
+}
+
 int SliderSetGroup::LoadGroup(XMLElement* srcGroupElement) {
 	if (srcGroupElement == nullptr)
 		return 1;
