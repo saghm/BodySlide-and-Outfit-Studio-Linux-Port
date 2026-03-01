@@ -15,6 +15,12 @@ if(NOT WIN32)
 endif()
 set(fbxsdk_dir ../fbxsdk)
 find_library(fbxsdk fbxsdk PATHS ${fbxsdk_dir}/lib/gcc/x64/release)
+if(fbxsdk)
+	set(HAS_FBXSDK TRUE)
+else()
+	set(HAS_FBXSDK FALSE)
+	message(STATUS "FBX SDK not found - OutfitStudio will build without FBX support")
+endif()
 
 set(commonsources
 	lib/FSEngine/FSBSA.cpp
@@ -110,11 +116,13 @@ set(BSsources
 add_executable(OutfitStudio ${OSsources})
 add_executable(BodySlide ${BSsources})
 
-target_compile_definitions(OutfitStudio PRIVATE USE_FBXSDK)
+if(HAS_FBXSDK)
+	target_compile_definitions(OutfitStudio PRIVATE USE_FBXSDK)
+endif()
 
 include(${wxWidgets_USE_FILE})
 target_include_directories(OutfitStudio SYSTEM PRIVATE
-	${fbxsdk_dir}/include
+	$<$<BOOL:${HAS_FBXSDK}>:${fbxsdk_dir}/include>
 	/usr/include/wine/windows
 	${GLIB2_INCLUDE_DIRS}
 	)
@@ -140,7 +148,7 @@ target_link_libraries(OutfitStudio
 	${wxWidgets_LIBRARIES}
 	${OPENGL_LIBRARIES}
 	${GLEW_LIBRARIES}
-	${fbxsdk}
+	$<$<BOOL:${HAS_FBXSDK}>:${fbxsdk}>
 	xml2)
 
 target_link_libraries(BodySlide
