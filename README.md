@@ -1,3 +1,9 @@
+You can find me in the [NaK Discord](https://discord.gg/9JWQzSeUWt)
+
+If you want to support the things I put out, I do have a [Ko-Fi](https://ko-fi.com/sulfurnitride) I will never charge money for any of my content.
+
+NOTE!!!111!!!11!!!!!  I use Claude/Codex, if you don't like AI please don't use this application. I'm looking for feedback not hate.
+
 BodySlide-and-Outfit-Studio
 ===========================
 
