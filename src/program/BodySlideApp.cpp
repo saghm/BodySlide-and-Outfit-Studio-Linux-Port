@@ -5475,6 +5475,12 @@ void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 			Config.SaveConfig(Config["AppDir"] + "/Config.xml");
 			app->InitArchives();
 
+			// Reload all data so changes take effect without restart
+			app->LoadAllCategories();
+			app->LoadAllGroups();
+			app->LoadSliderSets();
+			app->PopulateOutfitList(BodySlideConfig["SelectedOutfit"]);
+
 			auto cbForceBodyNormals = XRCCTRL(*this, "cbForceBodyNormals", wxCheckBox);
 			if (cbForceBodyNormals) {
 				if (Config.GetBoolValue("ShowForceBodyNormals")) {
