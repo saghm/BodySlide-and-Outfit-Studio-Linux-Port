@@ -1,0 +1,49 @@
+name: Build
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake build-essential pkg-config \
+            libwxgtk3.2-dev libwxgtk-gl3.2-dev \
+            libglew-dev libgl-dev \
+            libgtk-3-dev libglib2.0-dev \
+            libxml2-dev
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j$(nproc)
+
+      - name: Package
+        run: |
+          mkdir -p BodySlide-Linux/res
+          cp build/BodySlide BodySlide-Linux/
+          cp build/OutfitStudio BodySlide-Linux/
+          cp -r res/images res/shaders res/xrc BodySlide-Linux/res/
+          cp res/*.nif BodySlide-Linux/res/
+          cp res/*.txt BodySlide-Linux/res/
+          cp -r lang BodySlide-Linux/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BodySlide-Linux
+          path: BodySlide-Linux/
