@@ -24,113 +24,60 @@ jobs:
             libwxgtk3.2-dev \
             libglew-dev libgl-dev \
             libgtk-3-dev libglib2.0-dev \
-            libxml2-dev directx-headers-dev \
-            fuse libfuse2
+            libxml2-dev directx-headers-dev
 
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
         run: cmake --build build -j$(nproc)
 
-      - name: Prepare AppDir (BodySlide)
+      - name: Package
         run: |
-          mkdir -p BodySlide.AppDir/usr/bin/res
-          mkdir -p BodySlide.AppDir/usr/bin/lang
-          mkdir -p BodySlide.AppDir/usr/share/icons/hicolor/256x256/apps
-          mkdir -p BodySlide.AppDir/usr/share/applications
+          mkdir -p BodySlide-Linux/res
+          mkdir -p BodySlide-Linux/lang
+          mkdir -p BodySlide-Linux/lib
 
-          # Binary and resources side-by-side (app uses executable dir as AppDir)
-          cp build/BodySlide BodySlide.AppDir/usr/bin/
-          cp -r res/images res/shaders res/xrc BodySlide.AppDir/usr/bin/res/
-          cp res/*.nif BodySlide.AppDir/usr/bin/res/
-          cp res/*.txt BodySlide.AppDir/usr/bin/res/
-          cp -r lang/* BodySlide.AppDir/usr/bin/lang/
+          # Binaries
+          cp build/BodySlide BodySlide-Linux/
+          cp build/OutfitStudio BodySlide-Linux/
 
-          # Icon
-          cp res/images/BodySlide.png BodySlide.AppDir/usr/share/icons/hicolor/256x256/apps/bodyslide.png
-          cp res/images/BodySlide.png BodySlide.AppDir/bodyslide.png
+          # Resources
+          cp -r res/images res/shaders res/xrc BodySlide-Linux/res/
+          cp res/*.nif BodySlide-Linux/res/
+          cp res/*.txt BodySlide-Linux/res/
 
-          # Desktop file
-          cat > BodySlide.AppDir/bodyslide.desktop << 'DESKTOP'
-          [Desktop Entry]
-          Name=BodySlide
-          Exec=BodySlide
-          Icon=bodyslide
-          Type=Application
-          Categories=Utility;
-          DESKTOP
-          mkdir -p BodySlide.AppDir/usr/share/applications
-          cp BodySlide.AppDir/bodyslide.desktop BodySlide.AppDir/usr/share/applications/
+          # Translations
+          cp -r lang/* BodySlide-Linux/lang/
 
-          # AppRun script
-          cat > BodySlide.AppDir/AppRun << 'APPRUN'
+          # Bundle shared libraries that vary across distros
+          for lib in libGLEW libwx_gtk3u libwx_baseu; do
+            for f in $(ldd build/BodySlide | grep "$lib" | awk '{print $3}'); do
+              cp -L "$f" BodySlide-Linux/lib/
+            done
+          done
+
+          # Launcher scripts
+          cat > BodySlide-Linux/bodyslide.sh << 'LAUNCHER'
           #!/bin/bash
           SELF="$(readlink -f "$0")"
           HERE="${SELF%/*}"
-          export PATH="${HERE}/usr/bin:${PATH}"
-          export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH}"
-          exec "${HERE}/usr/bin/BodySlide" "$@"
-          APPRUN
-          chmod +x BodySlide.AppDir/AppRun
+          export LD_LIBRARY_PATH="${HERE}/lib:${LD_LIBRARY_PATH}"
+          exec "${HERE}/BodySlide" "$@"
+          LAUNCHER
+          chmod +x BodySlide-Linux/bodyslide.sh
 
-      - name: Prepare AppDir (OutfitStudio)
-        run: |
-          mkdir -p OutfitStudio.AppDir/usr/bin/res
-          mkdir -p OutfitStudio.AppDir/usr/bin/lang
-          mkdir -p OutfitStudio.AppDir/usr/share/icons/hicolor/256x256/apps
-          mkdir -p OutfitStudio.AppDir/usr/share/applications
-
-          # Binary and resources side-by-side (app uses executable dir as AppDir)
-          cp build/OutfitStudio OutfitStudio.AppDir/usr/bin/
-          cp -r res/images res/shaders res/xrc OutfitStudio.AppDir/usr/bin/res/
-          cp res/*.nif OutfitStudio.AppDir/usr/bin/res/
-          cp res/*.txt OutfitStudio.AppDir/usr/bin/res/
-          cp -r lang/* OutfitStudio.AppDir/usr/bin/lang/
-
-          # Icon
-          cp res/images/OutfitStudio.png OutfitStudio.AppDir/usr/share/icons/hicolor/256x256/apps/outfitstudio.png
-          cp res/images/OutfitStudio.png OutfitStudio.AppDir/outfitstudio.png
-
-          # Desktop file
-          cat > OutfitStudio.AppDir/outfitstudio.desktop << 'DESKTOP'
-          [Desktop Entry]
-          Name=Outfit Studio
-          Exec=OutfitStudio
-          Icon=outfitstudio
-          Type=Application
-          Categories=Utility;
-          DESKTOP
-          mkdir -p OutfitStudio.AppDir/usr/share/applications
-          cp OutfitStudio.AppDir/outfitstudio.desktop OutfitStudio.AppDir/usr/share/applications/
-
-          # AppRun script
-          cat > OutfitStudio.AppDir/AppRun << 'APPRUN'
+          cat > BodySlide-Linux/outfitstudio.sh << 'LAUNCHER'
           #!/bin/bash
           SELF="$(readlink -f "$0")"
           HERE="${SELF%/*}"
-          export PATH="${HERE}/usr/bin:${PATH}"
-          export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH}"
-          exec "${HERE}/usr/bin/OutfitStudio" "$@"
-          APPRUN
-          chmod +x OutfitStudio.AppDir/AppRun
+          export LD_LIBRARY_PATH="${HERE}/lib:${LD_LIBRARY_PATH}"
+          exec "${HERE}/OutfitStudio" "$@"
+          LAUNCHER
+          chmod +x BodySlide-Linux/outfitstudio.sh
 
-      - name: Bundle libraries and create AppImages
-        run: |
-          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          chmod +x linuxdeploy-x86_64.AppImage
-
-          ./linuxdeploy-x86_64.AppImage --appdir BodySlide.AppDir --output appimage
-          ./linuxdeploy-x86_64.AppImage --appdir OutfitStudio.AppDir --output appimage
-
-      - name: Upload BodySlide AppImage
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BodySlide-Linux-AppImage
-          path: BodySlide*.AppImage
-
-      - name: Upload OutfitStudio AppImage
-        uses: actions/upload-artifact@v4
-        with:
-          name: OutfitStudio-Linux-AppImage
-          path: Outfit_Studio*.AppImage
+          name: BodySlide-Linux
+          path: BodySlide-Linux/
