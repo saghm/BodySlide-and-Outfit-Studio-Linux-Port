@@ -5918,26 +5918,20 @@ void BodySlideFrame::OnSettings(wxCommandEvent& WXUNUSED(event)) {
 #endif
 
 			Config.SaveConfig(Config["AppDir"] + "/Config.xml");
-			app->InitArchives();
+
+			// Update target game (used by LoadSliderSets etc. for subdirectory selection)
+			app->targetGame = (TargetGame)Config.GetIntValue("TargetGame");
 
 #ifndef _WINDOWS
 			// Re-initialize cache (may point to different DB if profile/instance changed)
 			app->InitCache();
 #endif
 
-			// Reload all data so changes take effect without restart
+			// Reload all data and refresh UI
 			app->LoadAllCategories();
 			app->LoadAllGroups();
 			app->LoadSliderSets();
-
-			// Clear selected outfit if it no longer exists in the new profile
-			std::string selectedOutfit = BodySlideConfig["SelectedOutfit"];
-			if (!selectedOutfit.empty() && !app->OutfitExists(selectedOutfit)) {
-				selectedOutfit.clear();
-				BodySlideConfig.SetValue("SelectedOutfit", "");
-			}
-
-			app->PopulateOutfitList(selectedOutfit);
+			app->LoadData();
 
 			auto cbForceBodyNormals = XRCCTRL(*this, "cbForceBodyNormals", wxCheckBox);
 			if (cbForceBodyNormals) {
