@@ -24,26 +24,113 @@ jobs:
             libwxgtk3.2-dev \
             libglew-dev libgl-dev \
             libgtk-3-dev libglib2.0-dev \
-            libxml2-dev directx-headers-dev
+            libxml2-dev directx-headers-dev \
+            fuse libfuse2
 
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
 
       - name: Build
         run: cmake --build build -j$(nproc)
 
-      - name: Package
+      - name: Prepare AppDir (BodySlide)
         run: |
-          mkdir -p BodySlide-Linux/res
-          cp build/BodySlide BodySlide-Linux/
-          cp build/OutfitStudio BodySlide-Linux/
-          cp -r res/images res/shaders res/xrc BodySlide-Linux/res/
-          cp res/*.nif BodySlide-Linux/res/
-          cp res/*.txt BodySlide-Linux/res/
-          cp -r lang BodySlide-Linux/
+          mkdir -p BodySlide.AppDir/usr/bin
+          mkdir -p BodySlide.AppDir/usr/share/bodyslide/res
+          mkdir -p BodySlide.AppDir/usr/share/bodyslide/lang
+          mkdir -p BodySlide.AppDir/usr/share/icons/hicolor/256x256/apps
+          mkdir -p BodySlide.AppDir/usr/share/applications
 
-      - name: Upload artifact
+          cp build/BodySlide BodySlide.AppDir/usr/bin/
+          cp -r res/images res/shaders res/xrc BodySlide.AppDir/usr/share/bodyslide/res/
+          cp res/*.nif BodySlide.AppDir/usr/share/bodyslide/res/
+          cp res/*.txt BodySlide.AppDir/usr/share/bodyslide/res/
+          cp -r lang/* BodySlide.AppDir/usr/share/bodyslide/lang/
+
+          # Icon
+          cp res/images/BodySlide.png BodySlide.AppDir/usr/share/icons/hicolor/256x256/apps/bodyslide.png
+          cp res/images/BodySlide.png BodySlide.AppDir/bodyslide.png
+
+          # Desktop file
+          cat > BodySlide.AppDir/usr/share/applications/bodyslide.desktop << 'DESKTOP'
+          [Desktop Entry]
+          Name=BodySlide
+          Exec=BodySlide
+          Icon=bodyslide
+          Type=Application
+          Categories=Utility;
+          DESKTOP
+          cp BodySlide.AppDir/usr/share/applications/bodyslide.desktop BodySlide.AppDir/bodyslide.desktop
+
+          # AppRun script
+          cat > BodySlide.AppDir/AppRun << 'APPRUN'
+          #!/bin/bash
+          SELF="$(readlink -f "$0")"
+          HERE="${SELF%/*}"
+          export PATH="${HERE}/usr/bin:${PATH}"
+          export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH}"
+          cd "${HERE}/usr/share/bodyslide"
+          exec "${HERE}/usr/bin/BodySlide" "$@"
+          APPRUN
+          chmod +x BodySlide.AppDir/AppRun
+
+      - name: Prepare AppDir (OutfitStudio)
+        run: |
+          mkdir -p OutfitStudio.AppDir/usr/bin
+          mkdir -p OutfitStudio.AppDir/usr/share/outfitstudio/res
+          mkdir -p OutfitStudio.AppDir/usr/share/outfitstudio/lang
+          mkdir -p OutfitStudio.AppDir/usr/share/icons/hicolor/256x256/apps
+          mkdir -p OutfitStudio.AppDir/usr/share/applications
+
+          cp build/OutfitStudio OutfitStudio.AppDir/usr/bin/
+          cp -r res/images res/shaders res/xrc OutfitStudio.AppDir/usr/share/outfitstudio/res/
+          cp res/*.nif OutfitStudio.AppDir/usr/share/outfitstudio/res/
+          cp res/*.txt OutfitStudio.AppDir/usr/share/outfitstudio/res/
+          cp -r lang/* OutfitStudio.AppDir/usr/share/outfitstudio/lang/
+
+          # Icon
+          cp res/images/OutfitStudio.png OutfitStudio.AppDir/usr/share/icons/hicolor/256x256/apps/outfitstudio.png
+          cp res/images/OutfitStudio.png OutfitStudio.AppDir/outfitstudio.png
+
+          # Desktop file
+          cat > OutfitStudio.AppDir/usr/share/applications/outfitstudio.desktop << 'DESKTOP'
+          [Desktop Entry]
+          Name=Outfit Studio
+          Exec=OutfitStudio
+          Icon=outfitstudio
+          Type=Application
+          Categories=Utility;
+          DESKTOP
+          cp OutfitStudio.AppDir/usr/share/applications/outfitstudio.desktop OutfitStudio.AppDir/outfitstudio.desktop
+
+          # AppRun script
+          cat > OutfitStudio.AppDir/AppRun << 'APPRUN'
+          #!/bin/bash
+          SELF="$(readlink -f "$0")"
+          HERE="${SELF%/*}"
+          export PATH="${HERE}/usr/bin:${PATH}"
+          export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH}"
+          cd "${HERE}/usr/share/outfitstudio"
+          exec "${HERE}/usr/bin/OutfitStudio" "$@"
+          APPRUN
+          chmod +x OutfitStudio.AppDir/AppRun
+
+      - name: Bundle libraries and create AppImages
+        run: |
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+
+          ./linuxdeploy-x86_64.AppImage --appdir BodySlide.AppDir --output appimage
+          ./linuxdeploy-x86_64.AppImage --appdir OutfitStudio.AppDir --output appimage
+
+      - name: Upload BodySlide AppImage
         uses: actions/upload-artifact@v4
         with:
-          name: BodySlide-Linux
-          path: BodySlide-Linux/
+          name: BodySlide-Linux-AppImage
+          path: BodySlide*.AppImage
+
+      - name: Upload OutfitStudio AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: OutfitStudio-Linux-AppImage
+          path: Outfit_Studio*.AppImage
