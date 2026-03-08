@@ -1684,6 +1684,9 @@ void BodySlideApp::LaunchOutfitStudio(const wxString& args) {
 void BodySlideApp::ApplySliders(
 	const std::string& targetShape, std::vector<Slider>& sliderSet, std::vector<Vector3>& verts, std::vector<uint16_t>& ZapIdx, std::vector<Vector2>* uvs) {
 	for (auto& slider : sliderSet) {
+		if (slider.linkedDataSets.empty())
+			continue;
+
 		float val = slider.value;
 		if (slider.zap && !slider.uv) {
 			if (val > 0)
@@ -1693,6 +1696,8 @@ void BodySlideApp::ApplySliders(
 		else {
 			if (slider.invert)
 				val = 1.0f - val;
+			else if (val == 0.0f)
+				continue;
 
 			for (size_t j = 0; j < slider.linkedDataSets.size(); j++) {
 				if (slider.uv) {
@@ -1706,7 +1711,7 @@ void BodySlideApp::ApplySliders(
 	}
 
 	for (auto& slider : sliderSet)
-		if (slider.clamp && slider.value > 0)
+		if (slider.clamp && slider.value > 0 && !slider.linkedDataSets.empty())
 			for (size_t j = 0; j < slider.linkedDataSets.size(); j++)
 				dataSets.ApplyClamp(slider.linkedDataSets[j], targetShape, &verts);
 }
@@ -2173,30 +2178,35 @@ void BodySlideApp::UpdateMeshesFromSet() {
 
 void BodySlideApp::ApplyReferenceNormals(NifFile& nif) {
 	for (auto& s : nif.GetShapes()) {
-		std::string shapeName = s->name.get();
+		ApplyReferenceNormals(nif, s->name.get());
+	}
+}
 
-		if (refNormalsCache.find(shapeName) != refNormalsCache.end()) {
-			// Apply normals from file cache
-			NifFile& srcNif = refNormalsCache[shapeName];
+void BodySlideApp::ApplyReferenceNormals(NifFile& nif, const std::string& shapeName) {
+	if (shapeName.empty())
+		return;
+
+	if (refNormalsCache.find(shapeName) != refNormalsCache.end()) {
+		// Apply normals from file cache
+		NifFile& srcNif = refNormalsCache[shapeName];
+		nif.ApplyNormalsFromFile(srcNif, shapeName);
+	}
+	else {
+		// Check if reference normals file exists
+		wxString fileName = wxString::Format("%s/RefNormals/%s.nif", wxString::FromUTF8(Config["AppDir"]), wxString::FromUTF8(shapeName));
+		if (wxFile::Exists(fileName)) {
+			std::fstream file;
+			PlatformUtil::OpenFileStream(file, fileName.ToUTF8().data(), std::ios::in | std::ios::binary);
+
+			NifFile srcNif;
+			if (srcNif.Load(file) != 0)
+				return;
+
+			// Apply normals from file
 			nif.ApplyNormalsFromFile(srcNif, shapeName);
-		}
-		else {
-			// Check if reference normals file exists
-			wxString fileName = wxString::Format("%s/RefNormals/%s.nif", wxString::FromUTF8(Config["AppDir"]), wxString::FromUTF8(shapeName));
-			if (wxFile::Exists(fileName)) {
-				std::fstream file;
-				PlatformUtil::OpenFileStream(file, fileName.ToUTF8().data(), std::ios::in | std::ios::binary);
 
-				NifFile srcNif;
-				if (srcNif.Load(file) != 0)
-					continue;
-
-				// Apply normals from file
-				nif.ApplyNormalsFromFile(srcNif, shapeName);
-
-				// Move file to cache
-				refNormalsCache[shapeName] = std::move(srcNif);
-			}
+			// Move file to cache
+			refNormalsCache[shapeName] = std::move(srcNif);
 		}
 	}
 }
@@ -3237,12 +3247,12 @@ int BodySlideApp::BuildBodies(bool localPath, bool clean, bool tri, bool forceNo
 		nifBig.SetVertsForShape(shape, vertsHigh);
 		nifBig.SetUvsForShape(shape, uvsHigh);
 
-		if (!it->second.lockNormals) {
-			nifBig.CalcNormalsForShape(shape, forceNormals, it->second.smoothSeamNormals);
+			if (!it->second.lockNormals) {
+				nifBig.CalcNormalsForShape(shape, forceNormals, it->second.smoothSeamNormals);
 
-			if (forceNormals)
-				ApplyReferenceNormals(nifBig);
-		}
+				if (forceNormals)
+					ApplyReferenceNormals(nifBig, it->first);
+			}
 
 		nifBig.CalcTangentsForShape(shape);
 
@@ -3262,12 +3272,12 @@ int BodySlideApp::BuildBodies(bool localPath, bool clean, bool tri, bool forceNo
 			nifSmall.SetVertsForShape(shapeSmall, vertsLow);
 			nifSmall.SetUvsForShape(shapeSmall, uvsLow);
 
-			if (!it->second.lockNormals) {
-				nifSmall.CalcNormalsForShape(shapeSmall, forceNormals, it->second.smoothSeamNormals);
+				if (!it->second.lockNormals) {
+					nifSmall.CalcNormalsForShape(shapeSmall, forceNormals, it->second.smoothSeamNormals);
 
-				if (forceNormals)
-					ApplyReferenceNormals(nifSmall);
-			}
+					if (forceNormals)
+						ApplyReferenceNormals(nifSmall, it->first);
+				}
 
 			nifSmall.CalcTangentsForShape(shapeSmall);
 
@@ -3966,16 +3976,16 @@ int BodySlideApp::BuildListBodies(
 			nifBig.SetVertsForShape(shape, vertsHigh);
 			nifBig.SetUvsForShape(shape, uvsHigh);
 
-			if (!it->second.lockNormals) {
-				nifBig.CalcNormalsForShape(shape, forceNormals, it->second.smoothSeamNormals);
+				if (!it->second.lockNormals) {
+					nifBig.CalcNormalsForShape(shape, forceNormals, it->second.smoothSeamNormals);
 
-				if (forceNormals) {
+					if (forceNormals) {
 #ifndef _PPL_H
-					std::lock_guard<std::mutex> lock(refNormalsMutex);
+						std::lock_guard<std::mutex> lock(refNormalsMutex);
 #endif
-					ApplyReferenceNormals(nifBig);
+						ApplyReferenceNormals(nifBig, it->first);
+					}
 				}
-			}
 
 			nifBig.CalcTangentsForShape(shape);
 
@@ -3992,16 +4002,16 @@ int BodySlideApp::BuildListBodies(
 				nifSmall.SetVertsForShape(shapeSmall, vertsLow);
 				nifSmall.SetUvsForShape(shapeSmall, uvsLow);
 
-				if (!it->second.lockNormals) {
-					nifSmall.CalcNormalsForShape(shapeSmall, forceNormals, it->second.smoothSeamNormals);
+					if (!it->second.lockNormals) {
+						nifSmall.CalcNormalsForShape(shapeSmall, forceNormals, it->second.smoothSeamNormals);
 
-					if (forceNormals) {
+						if (forceNormals) {
 #ifndef _PPL_H
-						std::lock_guard<std::mutex> lock(refNormalsMutex);
+							std::lock_guard<std::mutex> lock(refNormalsMutex);
 #endif
-						ApplyReferenceNormals(nifSmall);
+							ApplyReferenceNormals(nifSmall, it->first);
+						}
 					}
-				}
 
 				nifSmall.CalcTangentsForShape(shapeSmall);
 
