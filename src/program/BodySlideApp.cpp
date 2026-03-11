@@ -34,6 +34,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <wx/choicdlg.h>
 #include <filesystem>
 #include <sys/stat.h>
+#include <execinfo.h>
 #include <glib.h>
 #include <gtk/gtk.h>
 #endif
@@ -577,6 +578,19 @@ void BodySlideApp::OnFatalException() {
 	logger.SetFormatter(false);
 
 	wxLogError("Fatal exception has occurred, the program will terminate.");
+
+#ifndef _WINDOWS
+	void* frames[64];
+	int count = backtrace(frames, 64);
+	char** symbols = backtrace_symbols(frames, count);
+	if (symbols) {
+		wxLogError("Stack trace:");
+		for (int i = 0; i < count; i++)
+			wxLogError("  %s", symbols[i]);
+		free(symbols);
+	}
+#endif
+
 	wxMessageBox(_("Fatal exception has occurred, the program will terminate."), _("Fatal exception"), wxICON_ERROR);
 
 	wxDebugReport report;

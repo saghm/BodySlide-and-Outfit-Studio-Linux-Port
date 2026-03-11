@@ -119,6 +119,12 @@ set(BSsources
 add_executable(OutfitStudio ${OSsources})
 add_executable(BodySlide ${BSsources})
 
+if(NOT WIN32)
+	# Export symbols so backtrace_symbols() can resolve function names
+	target_link_options(OutfitStudio PRIVATE -rdynamic)
+	target_link_options(BodySlide PRIVATE -rdynamic)
+endif()
+
 if(HAS_FBXSDK)
 	target_compile_definitions(OutfitStudio PRIVATE USE_FBXSDK)
 endif()
