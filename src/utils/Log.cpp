@@ -66,6 +66,9 @@ void Log::Initialize(int level, const wxString& fileName) {
 		//Open ofstream, creating empty log file
 		stream.open(fileName.ToStdString(), std::ios_base::app);
 		if (stream) {
+			// Flush after every write so crashes don't lose log output
+			stream << std::unitbuf;
+
 			wxLog* log = new wxLogStream(&stream);
 			log->SetLogLevel(level);
 
