@@ -1687,7 +1687,7 @@ void BodySlideApp::LaunchOutfitStudio(const wxString& args) {
 	const wxString osExec = "OutfitStudio";
 #endif
 
-	wxString osExecCmd = wxString::Format("\"%s\\%s\" %s", wxString::FromUTF8(Config["AppDir"]), osExec, args);
+	wxString osExecCmd = wxString::Format("\"%s/%s\" %s", wxString::FromUTF8(Config["AppDir"]), osExec, args);
 
 	if (!wxExecute(osExecCmd, wxEXEC_ASYNC)) {
 		wxLogError("Failed to execute '%s' process.", osExecCmd);
